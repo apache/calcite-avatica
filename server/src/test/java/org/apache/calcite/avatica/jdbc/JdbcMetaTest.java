@@ -17,9 +17,17 @@
 package org.apache.calcite.avatica.jdbc;
 
 import org.apache.calcite.avatica.AvaticaPreparedStatement;
+import org.apache.calcite.avatica.ColumnMetaData;
+import org.apache.calcite.avatica.ConnectionPropertiesImpl;
+import org.apache.calcite.avatica.Meta;
 import org.apache.calcite.avatica.Meta.ConnectionHandle;
 import org.apache.calcite.avatica.Meta.Signature;
 import org.apache.calcite.avatica.Meta.StatementHandle;
+import org.apache.calcite.avatica.NoSuchConnectionException;
+import org.apache.calcite.avatica.NoSuchStatementException;
+import org.apache.calcite.avatica.QueryState;
+import org.apache.calcite.avatica.remote.RemoteUserContext;
+import org.apache.calcite.avatica.remote.TypedValue;
 
 import com.google.common.cache.Cache;
 
@@ -33,6 +41,7 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -110,7 +119,7 @@ public class JdbcMetaTest {
         (Cache<Integer, StatementInfo>) Mockito.mock(Cache.class);
     Signature signature = Mockito.mock(Signature.class);
 
-    final StatementInfo statementInfo = new StatementInfo(statement);
+    final StatementInfo statementInfo = new StatementInfo(id, null, statement);
     final StatementHandle statementHandle = new StatementHandle(id, statementId, signature);
 
     Mockito.when(meta.getStatementCache()).thenReturn(statementCache);
@@ -142,7 +151,7 @@ public class JdbcMetaTest {
     PreparedStatement statement = Mockito.mock(PreparedStatement.class);
     Signature signature = Mockito.mock(Signature.class);
 
-    final StatementInfo statementInfo = new StatementInfo(statement);
+    final StatementInfo statementInfo = new StatementInfo(id, null, statement);
     final StatementHandle statementHandle = new StatementHandle(id, statementId, signature);
 
     Mockito.when(meta.getStatementCache()).thenReturn(statementCache);
@@ -322,6 +331,179 @@ public class JdbcMetaTest {
         System.setProperty(JdbcMeta.CLIENT_PROPERTIES_DENYLIST_KEY, previous);
       }
     }
+  }
+
+  /** A statement handle is resolved within the connection that created the
+   * statement. Statement ids are allocated by a counter shared by all
+   * connections, so the same id under a different connection id refers to no
+   * statement. */
+  @Test public void testStatementIsScopedToItsConnection() throws Exception {
+    final JdbcMeta meta =
+        new JdbcMeta("jdbc:hsqldb:mem:JdbcMetaTestStatementScope", "SA", "");
+    final ConnectionHandle conn1 =
+        new ConnectionHandle("conn1-" + UUID.randomUUID());
+    final ConnectionHandle conn2 =
+        new ConnectionHandle("conn2-" + UUID.randomUUID());
+    meta.openConnection(conn1, Collections.emptyMap());
+    meta.openConnection(conn2, Collections.emptyMap());
+    try {
+      final StatementHandle setup = meta.createStatement(conn1);
+      meta.prepareAndExecute(setup, "CREATE TABLE items (id INT)", -1, -1, null);
+      meta.prepareAndExecute(setup, "INSERT INTO items VALUES (1), (2)", -1, -1, null);
+
+      // Execute a query on conn1, leaving one row for a later fetch.
+      final StatementHandle stmt1 = meta.createStatement(conn1);
+      final Meta.ExecuteResult result =
+          meta.prepareAndExecute(stmt1, "SELECT id FROM items ORDER BY id",
+              -1, 1, null);
+      assertThat(rowCount(result.resultSets.get(0).firstFrame), is(1));
+
+      // The same statement id under conn2 is unknown.
+      final StatementHandle stmt1OnConn2 =
+          new StatementHandle(conn2.id, stmt1.id, null);
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.fetch(stmt1OnConn2, 1, 100));
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.prepareAndExecute(stmt1OnConn2, "SELECT COUNT(*) FROM items",
+              -1, 10, null));
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.prepareAndExecuteBatch(stmt1OnConn2,
+              Collections.singletonList("DELETE FROM items")));
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.syncResults(stmt1OnConn2, new QueryState("SELECT id FROM items"), 0));
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.fetch(new StatementHandle(null, stmt1.id, null), 1, 100));
+
+      // Closing an unknown statement is a no-op.
+      meta.closeStatement(stmt1OnConn2);
+
+      // Same for prepared statements.
+      final StatementHandle prepared1 =
+          meta.prepare(conn1, "SELECT id FROM items WHERE id > ?", -1);
+      final StatementHandle prepared1OnConn2 =
+          new StatementHandle(conn2.id, prepared1.id, prepared1.signature);
+      final List<TypedValue> params =
+          Collections.singletonList(TypedValue.ofLocal(ColumnMetaData.Rep.INTEGER, 0));
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.execute(prepared1OnConn2, params, 10));
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.executeBatch(prepared1OnConn2, Collections.singletonList(params)));
+
+      // And for the implicit statements behind metadata result sets.
+      final Meta.MetaResultSet tableTypes = meta.getTableTypes(conn1);
+      assertThrows(NoSuchStatementException.class,
+          () -> meta.fetch(
+              new StatementHandle(conn2.id, tableTypes.statementId, null), 0, 100));
+
+      // Through conn1, the statements work as before and the table is intact.
+      assertThat(rowCount(meta.fetch(stmt1, 1, 100)), is(1));
+      final Meta.ExecuteResult count =
+          meta.execute(prepared1, params, 10);
+      assertThat(rowCount(count.resultSets.get(0).firstFrame), is(2));
+    } finally {
+      meta.closeConnection(conn2);
+      meta.closeConnection(conn1);
+    }
+  }
+
+  /** A connection is associated with the remote user that opened it, and is
+   * resolved only for requests made by that user. */
+  @Test public void testConnectionIsScopedToItsRemoteUser() throws Exception {
+    final JdbcMeta meta =
+        new JdbcMeta("jdbc:hsqldb:mem:JdbcMetaTestConnectionScope", "SA", "");
+    final ConnectionHandle conn1 =
+        new ConnectionHandle("conn1-" + UUID.randomUUID());
+    final ConnectionHandle noUserConn =
+        new ConnectionHandle("conn-" + UUID.randomUUID());
+    RemoteUserContext.callAs("user1", () -> {
+      meta.openConnection(conn1, Collections.emptyMap());
+      return null;
+    });
+    meta.openConnection(noUserConn, Collections.emptyMap());
+    try {
+      final StatementHandle stmt1 = RemoteUserContext.callAs("user1", () -> {
+        final StatementHandle setup = meta.createStatement(conn1);
+        meta.prepareAndExecute(setup, "CREATE TABLE items (id INT)", -1, -1, null);
+        meta.prepareAndExecute(setup, "INSERT INTO items VALUES (1), (2)", -1, -1, null);
+        final StatementHandle s = meta.createStatement(conn1);
+        meta.prepareAndExecute(s, "SELECT id FROM items ORDER BY id", -1, 1, null);
+        return s;
+      });
+      final StatementHandle prepared1 = RemoteUserContext.callAs("user1",
+          () -> meta.prepare(conn1, "SELECT id FROM items WHERE id > ?", -1));
+      final List<TypedValue> params =
+          Collections.singletonList(TypedValue.ofLocal(ColumnMetaData.Rep.INTEGER, 0));
+
+      // For a different user, and for a request without a user, conn1 and its
+      // statements are unknown.
+      for (String user : new String[] {"user2", null}) {
+        RemoteUserContext.callAs(user, () -> {
+          assertThrows(NoSuchStatementException.class,
+              () -> meta.fetch(stmt1, 1, 100));
+          assertThrows(NoSuchStatementException.class,
+              () -> meta.prepareAndExecute(stmt1, "SELECT COUNT(*) FROM items",
+                  -1, 10, null));
+          assertThrows(NoSuchStatementException.class,
+              () -> meta.prepareAndExecuteBatch(stmt1,
+                  Collections.singletonList("DELETE FROM items")));
+          assertThrows(NoSuchStatementException.class,
+              () -> meta.execute(prepared1, params, 10));
+          assertThrows(NoSuchStatementException.class,
+              () -> meta.executeBatch(prepared1, Collections.singletonList(params)));
+          assertThrows(NoSuchConnectionException.class,
+              () -> meta.createStatement(conn1));
+          assertThrows(NoSuchConnectionException.class,
+              () -> meta.prepare(conn1, "SELECT COUNT(*) FROM items", -1));
+          assertThrows(NoSuchConnectionException.class,
+              () -> meta.getTableTypes(conn1));
+          assertThrows(NoSuchConnectionException.class,
+              () -> meta.connectionSync(conn1, new ConnectionPropertiesImpl()));
+          assertThrows(NoSuchConnectionException.class,
+              () -> meta.commit(conn1));
+          assertThrows(NoSuchConnectionException.class,
+              () -> meta.syncResults(stmt1, new QueryState("SELECT id FROM items"), 0));
+          // The id is in use, so opening it again fails and leaves conn1 as is.
+          assertThrows(RuntimeException.class,
+              () -> meta.openConnection(conn1, Collections.emptyMap()));
+          // Closing an unknown statement or connection is a no-op.
+          meta.closeStatement(stmt1);
+          meta.closeConnection(conn1);
+          return null;
+        });
+      }
+
+      // A connection opened without a user is only resolved for requests
+      // without a user.
+      RemoteUserContext.callAs("user2", () -> {
+        assertThrows(NoSuchConnectionException.class,
+            () -> meta.createStatement(noUserConn));
+        return null;
+      });
+      meta.createStatement(noUserConn);
+
+      // For user1, conn1 and its statements work as before.
+      RemoteUserContext.callAs("user1", () -> {
+        assertThat(rowCount(meta.fetch(stmt1, 1, 100)), is(1));
+        final Meta.ExecuteResult result = meta.execute(prepared1, params, 10);
+        assertThat(rowCount(result.resultSets.get(0).firstFrame), is(2));
+        return null;
+      });
+    } finally {
+      RemoteUserContext.callAs("user1", () -> {
+        meta.closeConnection(conn1);
+        return null;
+      });
+      meta.closeConnection(noUserConn);
+    }
+    assertThat(meta.getConnectionCache().size(), is(0L));
+  }
+
+  private static int rowCount(Meta.Frame frame) {
+    int n = 0;
+    for (Object ignored : frame.rows) {
+      n++;
+    }
+    return n;
   }
 }
 

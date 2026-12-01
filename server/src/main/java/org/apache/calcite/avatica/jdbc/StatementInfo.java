@@ -20,6 +20,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
+import java.util.Objects;
 
 /**
  * All we know about a statement. Encapsulates a {@link ResultSet}.
@@ -27,6 +28,10 @@ import java.sql.Statement;
 public class StatementInfo {
   private volatile Boolean relativeSupported = null;
 
+  /** Id of the Avatica connection that created this statement; null if unknown. */
+  private final String connectionId;
+  /** Remote user that created this statement; null if unauthenticated. */
+  private final String remoteUser;
   final Statement statement; // sometimes a PreparedStatement
   private ResultSet resultSet;
   private long position = 0;
@@ -35,9 +40,67 @@ public class StatementInfo {
   // a null ResultSet (from an update) from the lack of a ResultSet.
   private boolean resultsInitialized = false;
 
-  public StatementInfo(Statement statement) {
-    // May be null when coming from a DatabaseMetaData call
+  /**
+   * Creates a StatementInfo owned by the given Avatica connection and remote
+   * user.
+   *
+   * @param connectionId Id of the Avatica connection that created the statement
+   * @param remoteUser Remote user that created the statement (see
+   *     {@link org.apache.calcite.avatica.remote.RemoteUserContext}), or null
+   *     if the request was not authenticated
+   * @param statement The JDBC statement; may be null when coming from a
+   *     DatabaseMetaData call
+   */
+  public StatementInfo(String connectionId, String remoteUser,
+      Statement statement) {
+    this.connectionId = connectionId;
+    this.remoteUser = remoteUser;
     this.statement = statement;
+  }
+
+  /**
+   * Creates a StatementInfo with no owning connection.
+   *
+   * <p>A StatementInfo without an owner is never returned by {@link JdbcMeta}
+   * for a request, because {@link #isOwnedBy(String, String)} is always false
+   * for it.
+   *
+   * @deprecated Use {@link #StatementInfo(String, String, Statement)}
+   */
+  @Deprecated // to be removed before 2.0
+  public StatementInfo(Statement statement) {
+    this(null, null, statement);
+  }
+
+  /**
+   * @return The id of the Avatica connection that created this statement,
+   *     or null if unknown.
+   */
+  public String getConnectionId() {
+    return connectionId;
+  }
+
+  /**
+   * @return The remote user that created this statement, or null if the
+   *     request was not authenticated.
+   */
+  public String getRemoteUser() {
+    return remoteUser;
+  }
+
+  /**
+   * Returns whether this statement belongs to the given Avatica connection
+   * and remote user.
+   *
+   * @param connectionId Id of an Avatica connection
+   * @param remoteUser Remote user making the request, or null if the request
+   *     is not authenticated
+   * @return True if this statement was created by {@code connectionId} on
+   *     behalf of {@code remoteUser}
+   */
+  public boolean isOwnedBy(String connectionId, String remoteUser) {
+    return this.connectionId != null && this.connectionId.equals(connectionId)
+        && Objects.equals(this.remoteUser, remoteUser);
   }
 
   // Visible for testing

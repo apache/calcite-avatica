@@ -34,6 +34,7 @@ import org.apache.calcite.avatica.metrics.noop.NoopMetricsSystem;
 import org.apache.calcite.avatica.proto.Common;
 import org.apache.calcite.avatica.proto.Requests;
 import org.apache.calcite.avatica.remote.ProtobufMeta;
+import org.apache.calcite.avatica.remote.RemoteUserContext;
 import org.apache.calcite.avatica.remote.TypedValue;
 import org.apache.calcite.avatica.util.Unsafe;
 
@@ -119,6 +120,17 @@ public class JdbcMeta implements ProtobufMeta {
   private final String url;
   private final Properties info;
   private final Cache<String, Connection> connectionCache;
+  /** Remote user that opened each connection in {@link #connectionCache},
+   * keyed by the connection object (compared by identity) rather than by its
+   * id, so that an id reused after expiry never sees a stale owner.
+   *
+   * <p>An entry is added before its connection is put in
+   * {@link #connectionCache} and is never replaced. Weak keys do not drop an
+   * entry while its connection is cached, because the cache holds the
+   * connection strongly. A connection with no entry here is not found for
+   * any request. */
+  private final Cache<Connection, ConnectionOwner> connectionOwners =
+      CacheBuilder.newBuilder().weakKeys().build();
   private final Cache<Integer, StatementInfo> statementCache;
   private final MetricsSystem metrics;
 
@@ -406,7 +418,7 @@ public class JdbcMeta implements ProtobufMeta {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getTables(catalog, schemaPattern.s,
               tableNamePattern.s, toArray(typeList));
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -418,12 +430,71 @@ public class JdbcMeta implements ProtobufMeta {
     * which it is registered. This should be used for metadata ResultSets, which
     * have an implicit statement created.
     */
-  private int registerMetaStatement(ResultSet rs) throws SQLException {
+  private int registerMetaStatement(String connectionId, ResultSet rs)
+      throws SQLException {
     final int id = statementIdGenerator.getAndIncrement();
-    StatementInfo statementInfo = new StatementInfo(rs.getStatement());
+    StatementInfo statementInfo =
+        new StatementInfo(connectionId, RemoteUserContext.current(), rs.getStatement());
     statementInfo.setResultSet(rs);
     statementCache.put(id, statementInfo);
     return id;
+  }
+
+  /**
+   * Looks up the statement referenced by a handle.
+   *
+   * <p>Statement ids are allocated from a single counter shared by all
+   * connections, so a statement is identified by its id together with the
+   * connection that created it. A statement is only returned if it was
+   * created by the connection named in the handle, on behalf of the remote
+   * user making the current request (see {@link RemoteUserContext});
+   * otherwise it is treated as not found. The owner fields of
+   * {@link StatementInfo} are final, so the returned object is the one whose
+   * owner was checked.
+   *
+   * @param cache Statement cache
+   * @param h Statement handle supplied by the client
+   * @return The statement, or null if there is no such statement owned by
+   *     {@code h.connectionId} and the current remote user
+   */
+  private static StatementInfo lookupStatement(Cache<Integer, StatementInfo> cache,
+      StatementHandle h) {
+    final StatementInfo info = cache.getIfPresent(h.id);
+    if (info == null) {
+      return null;
+    }
+    final String remoteUser = RemoteUserContext.current();
+    if (!info.isOwnedBy(h.connectionId, remoteUser)) {
+      LOG.debug("statement {} not found for connection {} and user {}; "
+              + "it belongs to connection {} and user {}",
+          h.id, h.connectionId, remoteUser, info.getConnectionId(), info.getRemoteUser());
+      return null;
+    }
+    return info;
+  }
+
+  /**
+   * Returns whether a connection belongs to the remote user making the
+   * current request (see {@link RemoteUserContext}).
+   *
+   * <p>A connection belongs to the remote user that opened it; a connection
+   * opened without a remote user belongs to requests without one. A
+   * connection whose owner is not known (for example, one placed directly
+   * into {@link #getConnectionCache()}) belongs to no request.
+   *
+   * @param connectionId Connection id supplied by the client
+   * @param conn The connection cached under {@code connectionId}
+   * @return Whether the connection belongs to the current remote user
+   */
+  private boolean belongsToCurrentUser(String connectionId, Connection conn) {
+    final ConnectionOwner owner = connectionOwners.getIfPresent(conn);
+    final String remoteUser = RemoteUserContext.current();
+    if (owner == null || !Objects.equals(owner.remoteUser, remoteUser)) {
+      LOG.debug("connection {} not found for user {}; it belongs to user {}",
+          connectionId, remoteUser, owner == null ? "<unknown>" : owner.remoteUser);
+      return false;
+    }
+    return true;
   }
 
   public MetaResultSet getColumns(ConnectionHandle ch, String catalog, Pat schemaPattern,
@@ -432,7 +503,7 @@ public class JdbcMeta implements ProtobufMeta {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getColumns(catalog, schemaPattern.s,
               tableNamePattern.s, columnNamePattern.s);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -443,7 +514,7 @@ public class JdbcMeta implements ProtobufMeta {
     try {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getSchemas(catalog, schemaPattern.s);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -453,7 +524,7 @@ public class JdbcMeta implements ProtobufMeta {
   public MetaResultSet getCatalogs(ConnectionHandle ch) {
     try {
       final ResultSet rs = getConnection(ch.id).getMetaData().getCatalogs();
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -463,7 +534,7 @@ public class JdbcMeta implements ProtobufMeta {
   public MetaResultSet getTableTypes(ConnectionHandle ch) {
     try {
       final ResultSet rs = getConnection(ch.id).getMetaData().getTableTypes();
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -476,7 +547,7 @@ public class JdbcMeta implements ProtobufMeta {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getProcedures(catalog, schemaPattern.s,
               procedureNamePattern.s);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -489,7 +560,7 @@ public class JdbcMeta implements ProtobufMeta {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getProcedureColumns(catalog,
               schemaPattern.s, procedureNamePattern.s, columnNamePattern.s);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -502,7 +573,7 @@ public class JdbcMeta implements ProtobufMeta {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getColumnPrivileges(catalog, schema,
               table, columnNamePattern.s);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -515,7 +586,7 @@ public class JdbcMeta implements ProtobufMeta {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getTablePrivileges(catalog,
               schemaPattern.s, tableNamePattern.s);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -530,7 +601,7 @@ public class JdbcMeta implements ProtobufMeta {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getBestRowIdentifier(catalog, schema,
               table, scope, nullable);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -543,7 +614,7 @@ public class JdbcMeta implements ProtobufMeta {
     try {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getVersionColumns(catalog, schema, table);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -556,7 +627,7 @@ public class JdbcMeta implements ProtobufMeta {
     try {
       final ResultSet rs =
           getConnection(ch.id).getMetaData().getPrimaryKeys(catalog, schema, table);
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -582,7 +653,7 @@ public class JdbcMeta implements ProtobufMeta {
   public MetaResultSet getTypeInfo(ConnectionHandle ch) {
     try {
       final ResultSet rs = getConnection(ch.id).getMetaData().getTypeInfo();
-      int stmtId = registerMetaStatement(rs);
+      int stmtId = registerMetaStatement(ch.id, rs);
       return JdbcResultSet.create(ch.id, stmtId, rs);
     } catch (SQLException e) {
       throw new RuntimeException(e);
@@ -643,7 +714,8 @@ public class JdbcMeta implements ProtobufMeta {
       throw new NullPointerException("Connection id is null.");
     }
     Connection conn = connectionCache.getIfPresent(id);
-    if (conn == null) {
+    // A connection that belongs to a different user is not found.
+    if (conn == null || !belongsToCurrentUser(id, conn)) {
       throw new NoSuchConnectionException("Connection not found: invalid id, closed, or expired: "
           + id);
     }
@@ -655,7 +727,8 @@ public class JdbcMeta implements ProtobufMeta {
       final Connection conn = getConnection(ch.id);
       final Statement statement = conn.createStatement();
       final int id = statementIdGenerator.getAndIncrement();
-      statementCache.put(id, new StatementInfo(statement));
+      statementCache.put(id,
+          new StatementInfo(ch.id, RemoteUserContext.current(), statement));
       StatementHandle h = new StatementHandle(ch.id, id, null);
       LOG.trace("created statement {}", h);
       return h;
@@ -665,7 +738,7 @@ public class JdbcMeta implements ProtobufMeta {
   }
 
   @Override public void closeStatement(StatementHandle h) {
-    StatementInfo info = statementCache.getIfPresent(h.id);
+    StatementInfo info = lookupStatement(statementCache, h);
     if (info == null || info.statement == null) {
       LOG.debug("client requested close unknown statement {}", h);
       return;
@@ -700,9 +773,18 @@ public class JdbcMeta implements ProtobufMeta {
     // Avoid global synchronization of connection opening
     try {
       Connection conn = createConnection(url, fullInfo);
+      // Record the owner before the connection becomes visible in the cache,
+      // so that it is never usable without an owner to check against.
+      // Never replace the owner of a connection object that is already
+      // registered (e.g. a driver that returned the same object twice).
+      if (connectionOwners.asMap().putIfAbsent(conn,
+          new ConnectionOwner(RemoteUserContext.current())) != null) {
+        throw new RuntimeException("Connection already exists: " + ch.id);
+      }
       Connection loadedConn = cacheAsMap.putIfAbsent(ch.id, conn);
       // Race condition: someone beat us to storing the connection in the cache.
       if (loadedConn != null) {
+        connectionOwners.invalidate(conn);
         conn.close();
         throw new RuntimeException("Connection already exists: " + ch.id);
       }
@@ -719,7 +801,7 @@ public class JdbcMeta implements ProtobufMeta {
 
   @Override public void closeConnection(ConnectionHandle ch) {
     Connection conn = connectionCache.getIfPresent(ch.id);
-    if (conn == null) {
+    if (conn == null || !belongsToCurrentUser(ch.id, conn)) {
       LOG.debug("client requested close unknown connection {}", ch);
       return;
     }
@@ -793,7 +875,8 @@ public class JdbcMeta implements ProtobufMeta {
       }
       // Set the maximum number of rows
       setMaxRows(statement, maxRowCount);
-      getStatementCache().put(id, new StatementInfo(statement));
+      getStatementCache().put(id,
+          new StatementInfo(ch.id, RemoteUserContext.current(), statement));
       StatementHandle h = new StatementHandle(ch.id, id,
           signature(statement.getMetaData(), statement.getParameterMetaData(),
               sql, statementType));
@@ -814,7 +897,7 @@ public class JdbcMeta implements ProtobufMeta {
   public ExecuteResult prepareAndExecute(StatementHandle h, String sql, long maxRowCount,
       int maxRowsInFirstFrame, PrepareCallback callback) throws NoSuchStatementException {
     try {
-      final StatementInfo info = getStatementCache().getIfPresent(h.id);
+      final StatementInfo info = lookupStatement(getStatementCache(), h);
       if (info == null) {
         throw new NoSuchStatementException(h);
       }
@@ -862,7 +945,7 @@ public class JdbcMeta implements ProtobufMeta {
       throws NoSuchStatementException {
     try {
       final Connection conn = getConnection(sh.connectionId);
-      final StatementInfo info = statementCache.getIfPresent(sh.id);
+      final StatementInfo info = lookupStatement(statementCache, sh);
       if (null == info) {
         throw new NoSuchStatementException(sh);
       }
@@ -886,9 +969,10 @@ public class JdbcMeta implements ProtobufMeta {
       NoSuchStatementException, MissingResultsException {
     LOG.trace("fetching {} offset:{} fetchMaxRowCount:{}", h, offset, fetchMaxRowCount);
     try {
-      final StatementInfo statementInfo = statementCache.getIfPresent(h.id);
+      final StatementInfo statementInfo = lookupStatement(statementCache, h);
       if (null == statementInfo) {
-        // Statement might have expired, or never existed on this server.
+        // Statement might have expired, never existed on this server, or
+        // belongs to another connection.
         throw new NoSuchStatementException(h);
       }
 
@@ -927,7 +1011,7 @@ public class JdbcMeta implements ProtobufMeta {
         throw new SQLException("exception while executing query: unbound parameter");
       }
 
-      final StatementInfo statementInfo = getStatementCache().getIfPresent(h.id);
+      final StatementInfo statementInfo = lookupStatement(getStatementCache(), h);
       if (null == statementInfo) {
         throw new NoSuchStatementException(h);
       }
@@ -997,7 +1081,7 @@ public class JdbcMeta implements ProtobufMeta {
       List<String> sqlCommands) throws NoSuchStatementException {
     try {
       // Get the statement
-      final StatementInfo info = statementCache.getIfPresent(h.id);
+      final StatementInfo info = lookupStatement(statementCache, h);
       if (info == null) {
         throw new NoSuchStatementException(h);
       }
@@ -1018,7 +1102,7 @@ public class JdbcMeta implements ProtobufMeta {
   @Override public ExecuteBatchResult executeBatch(StatementHandle h,
       List<List<TypedValue>> updateBatches) throws NoSuchStatementException {
     try {
-      final StatementInfo info = statementCache.getIfPresent(h.id);
+      final StatementInfo info = lookupStatement(statementCache, h);
       if (null == info) {
         throw new NoSuchStatementException(h);
       }
@@ -1050,7 +1134,7 @@ public class JdbcMeta implements ProtobufMeta {
   @Override public ExecuteBatchResult executeBatchProtobuf(StatementHandle h,
       List<Requests.UpdateBatch> updateBatches) throws NoSuchStatementException {
     try {
-      final StatementInfo info = statementCache.getIfPresent(h.id);
+      final StatementInfo info = lookupStatement(statementCache, h);
       if (null == info) {
         throw new NoSuchStatementException(h);
       }
@@ -1148,6 +1232,17 @@ public class JdbcMeta implements ProtobufMeta {
     }
   }
 
+  /** The remote user that opened a connection; null if the request that
+   * opened it was not authenticated. (A wrapper because cache values cannot
+   * be null.) */
+  private static final class ConnectionOwner {
+    final String remoteUser;
+
+    ConnectionOwner(String remoteUser) {
+      this.remoteUser = remoteUser;
+    }
+  }
+
   /** Callback for {@link #connectionCache} member expiration. */
   private class ConnectionExpiryHandler
       implements RemovalListener<String, Connection> {
@@ -1156,6 +1251,9 @@ public class JdbcMeta implements ProtobufMeta {
       String connectionId = notification.getKey();
       Connection doomed = notification.getValue();
       LOG.debug("Expiring connection {} because {}", connectionId, notification.getCause());
+      if (doomed != null) {
+        connectionOwners.invalidate(doomed);
+      }
       try {
         if (doomed != null) {
           doomed.close();

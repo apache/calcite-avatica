@@ -23,6 +23,7 @@ import org.apache.calcite.avatica.metrics.Timer.Context;
 import org.apache.calcite.avatica.metrics.noop.NoopMetricsSystem;
 import org.apache.calcite.avatica.remote.Handler.HandlerResponse;
 import org.apache.calcite.avatica.remote.JsonHandler;
+import org.apache.calcite.avatica.remote.RemoteUserContext;
 import org.apache.calcite.avatica.remote.Service;
 import org.apache.calcite.avatica.remote.Service.RpcMetadataResponse;
 import org.apache.calcite.avatica.util.UnsynchronizedBuffer;
@@ -125,12 +126,14 @@ public class AvaticaJsonHandler extends AbstractAvaticaHandler {
             String remoteUser = serverConfig.getRemoteUserExtractor().extract(request);
             jsonResponse = serverConfig.doAsRemoteUser(remoteUser,
                 request.getRemoteAddr(), new Callable<HandlerResponse<String>>() {
-                  @Override public HandlerResponse<String> call() {
-                    return jsonHandler.apply(jsonRequest);
+                  @Override public HandlerResponse<String> call() throws Exception {
+                    return RemoteUserContext.callAs(remoteUser,
+                        () -> jsonHandler.apply(jsonRequest));
                   }
                 });
           } else {
-            jsonResponse = jsonHandler.apply(jsonRequest);
+            jsonResponse = RemoteUserContext.callAs(request.getRemoteUser(),
+                () -> jsonHandler.apply(jsonRequest));
           }
         } catch (RemoteUserExtractionException e) {
           LOG.debug("Failed to extract remote user from request", e);

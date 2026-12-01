@@ -26,6 +26,7 @@ import org.apache.calcite.avatica.remote.MetricsHelper;
 import org.apache.calcite.avatica.remote.ProtobufHandler;
 import org.apache.calcite.avatica.remote.ProtobufTranslation;
 import org.apache.calcite.avatica.remote.ProtobufTranslationImpl;
+import org.apache.calcite.avatica.remote.RemoteUserContext;
 import org.apache.calcite.avatica.remote.Service;
 import org.apache.calcite.avatica.remote.Service.RpcMetadataResponse;
 import org.apache.calcite.avatica.util.UnsynchronizedBuffer;
@@ -126,12 +127,14 @@ public class AvaticaProtobufHandler extends AbstractAvaticaHandler {
           // The doAsRemoteUser call may disallow a user, need to throw 403 in that case.
           handlerResponse = serverConfig.doAsRemoteUser(remoteUser,
             request.getRemoteAddr(), new Callable<HandlerResponse<byte[]>>() {
-              @Override public HandlerResponse<byte[]> call() {
-                return pbHandler.apply(requestBytes);
+              @Override public HandlerResponse<byte[]> call() throws Exception {
+                return RemoteUserContext.callAs(remoteUser,
+                    () -> pbHandler.apply(requestBytes));
               }
             });
         } else {
-          handlerResponse = pbHandler.apply(requestBytes);
+          handlerResponse = RemoteUserContext.callAs(request.getRemoteUser(),
+              () -> pbHandler.apply(requestBytes));
         }
       } catch (RemoteUserExtractionException e) {
         LOG.debug("Failed to extract remote user from request", e);
