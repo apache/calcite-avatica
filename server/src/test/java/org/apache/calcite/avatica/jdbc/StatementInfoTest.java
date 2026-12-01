@@ -37,11 +37,36 @@ import static org.junit.Assert.assertTrue;
 public class StatementInfoTest {
 
   @Test
+  public void testOwnership() {
+    Statement stmt = Mockito.mock(Statement.class);
+    StatementInfo info = new StatementInfo("conn-a", "user1", stmt);
+    assertEquals("conn-a", info.getConnectionId());
+    assertEquals("user1", info.getRemoteUser());
+    assertTrue(info.isOwnedBy("conn-a", "user1"));
+    assertFalse(info.isOwnedBy("conn-b", "user1"));
+    assertFalse(info.isOwnedBy(null, "user1"));
+    assertFalse(info.isOwnedBy("conn-a", "user2"));
+    assertFalse(info.isOwnedBy("conn-a", null));
+
+    // A statement created without a remote user matches only requests
+    // without a remote user.
+    StatementInfo noUser = new StatementInfo("conn-a", null, stmt);
+    assertTrue(noUser.isOwnedBy("conn-a", null));
+    assertFalse(noUser.isOwnedBy("conn-a", "user1"));
+
+    // A StatementInfo without an owner belongs to no connection.
+    StatementInfo unowned = new StatementInfo(null, null, stmt);
+    assertNull(unowned.getConnectionId());
+    assertFalse(unowned.isOwnedBy(null, null));
+    assertFalse(unowned.isOwnedBy("conn-a", null));
+  }
+
+  @Test
   public void testLargeOffsets() throws Exception {
     Statement stmt = Mockito.mock(Statement.class);
     ResultSet results = Mockito.mock(ResultSet.class);
 
-    StatementInfo info = new StatementInfo(stmt);
+    StatementInfo info = new StatementInfo("conn", null, stmt);
 
     Mockito.when(results.relative(Integer.MAX_VALUE)).thenReturn(true, true);
     Mockito.when(results.relative(1)).thenReturn(true);
@@ -62,7 +87,7 @@ public class StatementInfoTest {
     Statement stmt = Mockito.mock(Statement.class);
     ResultSet results = Mockito.mock(ResultSet.class);
 
-    StatementInfo info = new StatementInfo(stmt);
+    StatementInfo info = new StatementInfo("conn", null, stmt);
     info.setResultSet(results);
 
     Mockito.when(results.next()).thenReturn(true, true, true, false);
@@ -81,7 +106,7 @@ public class StatementInfoTest {
     Statement stmt = Mockito.mock(Statement.class);
     ResultSet results = Mockito.mock(ResultSet.class);
 
-    StatementInfo info = new StatementInfo(stmt);
+    StatementInfo info = new StatementInfo("conn", null, stmt);
     info.setPosition(500);
 
     info.advanceResultSetToOffset(results, 400);
@@ -91,7 +116,7 @@ public class StatementInfoTest {
     Statement stmt = Mockito.mock(Statement.class);
     ResultSet results = Mockito.mock(ResultSet.class);
 
-    StatementInfo info = new StatementInfo(stmt);
+    StatementInfo info = new StatementInfo("conn", null, stmt);
 
     assertFalse("ResultSet should not be initialized", info.isResultSetInitialized());
     assertNull("ResultSet should be null", info.getResultSet());
@@ -107,7 +132,7 @@ public class StatementInfoTest {
     ResultSet results = Mockito.mock(ResultSet.class);
     final long offset = 500;
 
-    StatementInfo info = new StatementInfo(stmt);
+    StatementInfo info = new StatementInfo("conn", null, stmt);
     info.setResultSet(results);
 
     // relative() doesn't work
