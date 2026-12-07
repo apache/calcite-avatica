@@ -35,8 +35,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build site
         working-directory: site
-        run: |
-          CURRENT_UID=$(id -u):$(id -g) docker compose run build-site
+        run: docker compose run build-site
       - uses: actions/checkout@v7
         with:
           repository: apache/calcite-site
