@@ -28,7 +28,63 @@ For a full list of releases, see
 Downloads are available on the
 [downloads page]({{ site.baseurl }}/downloads/avatica.html).
 
-## <a href="https://github.com/apache/calcite-avatica/releases/tag/rel/avatica-1.29.0">1.29.0</a> / 2026-09-XX
+## <a href="https://github.com/apache/calcite-avatica/releases/tag/rel/avatica-1.30.0">1.30.0</a> / 2026-12-XX
+{: #v1-30-0}
+
+Avatica 1.30.0 contains dependency upgrades, improvements to the build system and bug fixes.
+
+Compatibility: This release is tested on Linux, macOS, Microsoft Windows;
+using JDK/OpenJDK versions 8, 11, 17, 21, 24;
+other software versions as specified in `gradle.properties`.
+
+Contributors to this release:
+Akash Kumar,
+Andreas Maechler,
+Dajiao Huang,
+Francis Chuang (release manager),
+Mihai Budiu,
+Mohd Irshad,
+Ruben Quesada Lopez.
+
+Features and bug fixes
+
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7797">CALCITE-7797</a>]
+  Update httpclient5 from 5.5 to 5.6.4 and httpcore5 from 5.3.5 to 5.4.3 in Avatica
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7796">CALCITE-7796</a>]
+  Avatica: hostname_verification=NONE has no effect with Apache HttpClient 5.6+
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7989">CALCITE-7989</a>]
+  Avatica: Validate connection and statement handles in JdbcMeta against their originating connection and remote user
+
+Build and tests
+
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7798">CALCITE-7798</a>]
+  Upgrade GitHub Docker actions to fix docker image builds
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7799">CALCITE-7799</a>]
+  Add GitHub workflow to check actions are in allowlist
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7802">CALCITE-7802</a>]
+  Upgrade Gradle wrapper validation action
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7813">CALCITE-7813</a>]
+  Pin Google OSS Fuzz GitHub actions to allowed hashes
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7823">CALCITE-7823</a>]
+  Upgrade GitHub actions
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7824">CALCITE-7824</a>]
+  Fix SARIF file output path in OSS Fuzz workflow
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7994">CALCITE-7994</a>]
+  Upgrade GitHub actions
+
+Website and documentation
+
+* Site: Update Gemfile.lock
+* Correct Avatica build and contribution instructions
+* Fix typo 'dependecies' to 'dependencies' in custom_client_artifacts.md
+* Bump addressable from 2.9.0 to 2.9.1 in /site
+* Bump addressable from 2.9.1 to 2.10.0 in /site
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-5896">CALCITE-5896</a>]
+  Document TLS client certificate JDBC URL options
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7995">CALCITE-7995</a>]
+  Run bundle install and bundle exec when building site to avoid gem version errors
+
+## <a href="https://github.com/apache/calcite-avatica/releases/tag/rel/avatica-1.29.0">1.29.0</a> / 2026-09-20
 {: #v1-29-0}
 
 Avatica 1.29.0 contains dependency upgrades, improvements to the docker images and bug fixes.
