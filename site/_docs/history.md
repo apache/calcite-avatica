@@ -28,10 +28,14 @@ For a full list of releases, see
 Downloads are available on the
 [downloads page]({{ site.baseurl }}/downloads/avatica.html).
 
-## <a href="https://github.com/apache/calcite-avatica/releases/tag/rel/avatica-1.30.0">1.30.0</a> / 2026-12-XX
+## <a href="https://github.com/apache/calcite-avatica/releases/tag/rel/avatica-1.30.0">1.30.0</a> / 2026-12-13
 {: #v1-30-0}
 
 Avatica 1.30.0 contains dependency upgrades, improvements to the build system and bug fixes.
+
+This release fixes **CVE-2026-141098** which resolves a security issue in the Avatica server where a missing authorization
+check allows authenticated users to access other users' statements and connections. This was resolved in
+<a href="https://issues.apache.org/jira/browse/CALCITE-7989">CALCITE-7989</a>.
 
 Compatibility: This release is tested on Linux, macOS, Microsoft Windows;
 using JDK/OpenJDK versions 8, 11, 17, 21, 24;
