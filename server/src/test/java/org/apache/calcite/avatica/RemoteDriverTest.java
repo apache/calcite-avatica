@@ -1862,6 +1862,9 @@ public class RemoteDriverTest {
 
     @Override public Response _apply(Request request) {
       final RequestLogger logger = THREAD_LOG.get();
+      if (!logger.enabled) {
+        return super._apply(request);
+      }
       try {
         String jsonRequest = JsonService.MAPPER.writeValueAsString(request);
         logger.requestStart(jsonRequest);

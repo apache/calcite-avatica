@@ -40,7 +40,7 @@ public class TLSCipherTest extends HttpBaseTest {
 
   @BeforeClass
   public static void setup() throws SQLException {
-    setupClass();
+    setupLocalService();
   }
 
   @Test

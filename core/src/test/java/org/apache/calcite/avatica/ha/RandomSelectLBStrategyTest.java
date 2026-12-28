@@ -16,33 +16,45 @@
  */
 package org.apache.calcite.avatica.ha;
 
+import org.apache.calcite.avatica.BuiltInConnectionProperty;
 import org.apache.calcite.avatica.ConnectionConfig;
+import org.apache.calcite.avatica.ConnectionConfigImpl;
 
-import org.junit.Assert;
 import org.junit.Test;
-import org.mockito.Mockito;
 
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Properties;
+import java.util.Set;
+
+import static org.hamcrest.CoreMatchers.hasItem;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * Tests for {@link RandomSelectLBStrategy}.
+ */
 public class RandomSelectLBStrategyTest {
 
-  ConnectionConfig mockedConnectionConfig = Mockito.mock(ConnectionConfig.class);
-  RandomSelectLBStrategy randomSelectLBStrategy = new RandomSelectLBStrategy();
+  @Test public void testSelectsFromConfiguredUrls() {
+    String[] expectedUrls = {
+        "http://host0", "http://host1", "http://host2", "http://host3", "http://host4",
+        "http://host5", "http://host6", "http://host7", "http://host8", "http://host9"
+    };
+    Set<String> allowed = new HashSet<>(Arrays.asList(expectedUrls));
+    Properties props = new Properties();
+    props.setProperty(BuiltInConnectionProperty.LB_URLS.camelName(),
+        String.join(",", expectedUrls));
+    ConnectionConfig config = new ConnectionConfigImpl(props);
+    RandomSelectLBStrategy strategy = new RandomSelectLBStrategy();
 
-  int numberOfHost = 100;
-
-  @Test
-  public void getLbURL() {
-    StringBuilder sb = new StringBuilder();
-    for (int i = 0; i < numberOfHost; i++) {
-      sb.append("http://host").append(i).append(",");
+    Set<String> selected = new HashSet<>();
+    for (int i = 0; i < 40; i++) {
+      String url = strategy.getLbURL(config);
+      assertThat("selected URL must be in configured list", allowed, hasItem(url));
+      selected.add(url);
     }
-    String inputString = sb.substring(0, sb.length() - 1);
-    Mockito.when(mockedConnectionConfig.getLbURLs()).thenReturn(inputString);
-    sb.delete(0, sb.length());
-    for (int i = 0; i < numberOfHost; i++) {
-      sb.append(randomSelectLBStrategy.getLbURL(mockedConnectionConfig)).append(",");
-    }
-    String actualString = sb.substring(0, sb.length() - 1);
-
-    Assert.assertNotEquals(inputString, actualString);
+    assertTrue("expected more than one distinct URL to be selected, got: " + selected,
+        selected.size() > 1);
   }
 }

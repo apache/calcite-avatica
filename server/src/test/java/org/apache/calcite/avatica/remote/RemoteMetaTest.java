@@ -21,6 +21,8 @@ import org.apache.calcite.avatica.AvaticaSpecificDatabaseMetaData;
 import org.apache.calcite.avatica.AvaticaSqlException;
 import org.apache.calcite.avatica.AvaticaStatement;
 import org.apache.calcite.avatica.AvaticaUtils;
+import org.apache.calcite.avatica.ConnectionConfig;
+import org.apache.calcite.avatica.ConnectionConfigImpl;
 import org.apache.calcite.avatica.ConnectionPropertiesImpl;
 import org.apache.calcite.avatica.ConnectionSpec;
 import org.apache.calcite.avatica.Meta;
@@ -29,6 +31,8 @@ import org.apache.calcite.avatica.jdbc.JdbcMeta;
 import org.apache.calcite.avatica.remote.AvaticaServersForTest.FullyRemoteJdbcMetaFactory;
 import org.apache.calcite.avatica.remote.Service.ErrorResponse;
 import org.apache.calcite.avatica.remote.Service.Response;
+import org.apache.calcite.avatica.server.AvaticaHandler;
+import org.apache.calcite.avatica.server.HandlerFactory;
 import org.apache.calcite.avatica.server.HttpServer;
 import org.apache.calcite.avatica.util.ArrayImpl;
 import org.apache.calcite.avatica.util.FilteredConstants;
@@ -37,7 +41,6 @@ import com.google.common.base.Throwables;
 import com.google.common.cache.Cache;
 
 import org.junit.AfterClass;
-import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -51,6 +54,7 @@ import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -71,6 +75,9 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
@@ -80,6 +87,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -798,17 +806,48 @@ public class RemoteMetaTest {
     }
   }
 
-  @Test public void testNoTimeout() throws Exception {
+  /** Starts a server on an ephemeral port that passes requests to {@code service}. */
+  private HttpServer startServer(Service service) {
+    final AvaticaHandler handler =
+        new HandlerFactory().getHandler(service, serialization, null, null);
+    final HttpServer httpServer =
+        new HttpServer.Builder().withHandler(handler).withPort(0).build();
+    httpServer.start();
+    return httpServer;
+  }
+
+  @Test public void testDelayedResponseWithinTimeoutSucceeds() throws Exception {
     ConnectionSpec.getDatabaseLock().lock();
-    try (AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(url)) {
-      final AvaticaStatement statement = conn.createStatement();
-      // Well within the default 180 seconds
-      statement.execute(
-          "select * from (values ('a', 1), ('b', 2)) /* DELAY=5000 */");
-      statement.getResultSet();
-      // We only care whether it times out
-      statement.close();
-      conn.close();
+    try {
+      final Service delayedService = new LocalService(FullyRemoteJdbcMetaFactory.getInstance()) {
+        @Override public ExecuteResponse apply(PrepareAndExecuteRequest request) {
+          try {
+            Thread.sleep(100);
+          } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+          }
+          return super.apply(request);
+        }
+      };
+      final HttpServer delayedServer = startServer(delayedService);
+      final String delayedUrl = SERVERS.getJdbcUrl(delayedServer.getPort(), serialization)
+          + ";http_response_timeout=30000";
+      try (AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(delayedUrl);
+           AvaticaStatement statement = conn.createStatement()) {
+        assertTrue("statement.execute() should return a ResultSet",
+            statement.execute("select * from (values ('a', 1), ('b', 2))"));
+        try (ResultSet rs = statement.getResultSet()) {
+          assertTrue("expected first row", rs.next());
+          assertEquals("a", rs.getString(1));
+          assertEquals(1, rs.getInt(2));
+          assertTrue("expected second row", rs.next());
+          assertEquals("b", rs.getString(1));
+          assertEquals(2, rs.getInt(2));
+          assertFalse("expected only two rows", rs.next());
+        }
+      } finally {
+        delayedServer.stop();
+      }
     } finally {
       ConnectionSpec.getDatabaseLock().unlock();
     }
@@ -816,16 +855,64 @@ public class RemoteMetaTest {
 
   @Test public void testTimeout() throws Exception {
     ConnectionSpec.getDatabaseLock().lock();
-    try (AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(
-        url + ";http_response_timeout=1000")) {
-      final AvaticaStatement statement = conn.createStatement();
-      statement.execute(
-          "select * from (values ('a', 1), ('b', 2)) /* DELAY=5000 */");
-      Assert.fail("Should have timed out");
-    } catch (SQLException e) {
-        // Expected outcome
+    try {
+      final CountDownLatch releaseServer = new CountDownLatch(1);
+      final Service slowService = new LocalService(FullyRemoteJdbcMetaFactory.getInstance()) {
+        @Override public ExecuteResponse apply(PrepareAndExecuteRequest request) {
+          try {
+            if (releaseServer.await(60, TimeUnit.SECONDS)) {
+              return new ExecuteResponse(Collections.emptyList(), false, null);
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return super.apply(request);
+        }
+      };
+      final HttpServer slowServer = startServer(slowService);
+      try {
+        final String slowUrl = SERVERS.getJdbcUrl(slowServer.getPort(), serialization)
+            + ";http_response_timeout=500;httpclient_factory="
+            + SwitchableResponseTimeoutClientFactory.class.getName();
+        try (AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(slowUrl);
+             AvaticaStatement statement = conn.createStatement()) {
+          SwitchableResponseTimeoutClientFactory.USE_CONFIGURED_TIMEOUT.set(true);
+          try {
+            SQLException e = assertThrows(SQLException.class,
+                () -> statement.execute("select * from (values ('a', 1), ('b', 2))"));
+            assertThat("root cause of " + e, Throwables.getRootCause(e),
+                instanceOf(SocketTimeoutException.class));
+          } finally {
+            SwitchableResponseTimeoutClientFactory.USE_CONFIGURED_TIMEOUT.set(false);
+            releaseServer.countDown();
+          }
+        }
+      } finally {
+        slowServer.stop();
+      }
     } finally {
       ConnectionSpec.getDatabaseLock().unlock();
+    }
+  }
+
+  /**
+   * Creates clients that apply the configured {@code http_response_timeout} only while
+   * {@link #USE_CONFIGURED_TIMEOUT} is set, and the default timeout otherwise.
+   *
+   * <p>A test can then use a short timeout for one request, while a slow machine still has time
+   * to open and close the connection.
+   */
+  public static class SwitchableResponseTimeoutClientFactory implements AvaticaHttpClientFactory {
+    static final AtomicBoolean USE_CONFIGURED_TIMEOUT = new AtomicBoolean();
+
+    @Override public AvaticaHttpClient getClient(URL url, ConnectionConfig config,
+        KerberosConnection kerberosUtil) {
+      AvaticaHttpClientFactory factory = AvaticaHttpClientFactoryImpl.getInstance();
+      AvaticaHttpClient configured = factory.getClient(url, config, kerberosUtil);
+      AvaticaHttpClient withDefaultTimeout =
+          factory.getClient(url, new ConnectionConfigImpl(new Properties()), kerberosUtil);
+      return request ->
+          (USE_CONFIGURED_TIMEOUT.get() ? configured : withDefaultTimeout).send(request);
     }
   }
 }

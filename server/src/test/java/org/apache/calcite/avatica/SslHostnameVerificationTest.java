@@ -38,7 +38,7 @@ import static org.junit.Assume.assumeFalse;
 public class SslHostnameVerificationTest extends HttpBaseTest {
 
   private static final File MISMATCHED_KEYSTORE =
-      new File(TARGET_DIR, "avatica-test-mismatched-hostname.jks");
+      new File(KEYSTORE_DIR, "avatica-test-mismatched-hostname.jks");
 
   private static String url;
 
@@ -54,7 +54,7 @@ public class SslHostnameVerificationTest extends HttpBaseTest {
         System.getProperty("java.vendor").contains("IBM")
     );
 
-    setupClass();
+    setupLocalService();
     // The certificate is issued to a different hostname than the one we connect to
     createSelfSignedKeyStore(MISMATCHED_KEYSTORE, "not-localhost.test", KEYSTORE_PASSWORD);
 

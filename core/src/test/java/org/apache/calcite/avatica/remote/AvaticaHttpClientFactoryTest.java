@@ -26,6 +26,9 @@ import java.net.URI;
 import java.net.URL;
 import java.util.Properties;
 
+import static org.hamcrest.CoreMatchers.instanceOf;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -67,6 +70,21 @@ public class AvaticaHttpClientFactoryTest {
     AvaticaHttpClientFactory httpClientFactory = new AvaticaHttpClientFactoryImpl();
 
     assertThrows(RuntimeException.class, () -> httpClientFactory.getClient(url, config, null));
+  }
+
+  @Test public void testHttpTimeoutsPropagatedToClient() throws Exception {
+    Properties props = new Properties();
+    props.setProperty(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.camelName(), "4500");
+    props.setProperty(BuiltInConnectionProperty.HTTP_RESPONSE_TIMEOUT.camelName(), "7500");
+    URL url = new URI("http://localhost:8765").toURL();
+    ConnectionConfig config = new ConnectionConfigImpl(props);
+    AvaticaHttpClientFactory httpClientFactory = new AvaticaHttpClientFactoryImpl();
+
+    AvaticaHttpClient client = httpClientFactory.getClient(url, config, null);
+    assertThat(client, instanceOf(AvaticaCommonsHttpClientImpl.class));
+    AvaticaCommonsHttpClientImpl commonsClient = (AvaticaCommonsHttpClientImpl) client;
+    assertEquals("connectTimeout", 4_500L, commonsClient.connectTimeout);
+    assertEquals("responseTimeout", 7_500L, commonsClient.responseTimeout);
   }
 }
 

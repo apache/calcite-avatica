@@ -16,12 +16,15 @@
  */
 package org.apache.calcite.avatica;
 
+import org.apache.calcite.avatica.ha.ShuffledRoundRobinLBStrategy;
+
 import org.junit.Test;
 
 import java.io.File;
 import java.nio.file.Paths;
 import java.util.Properties;
 
+import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.core.Is.is;
 import static org.junit.Assert.assertEquals;
@@ -63,6 +66,37 @@ public class ConnectionConfigImplTest {
     props.setProperty("fetch_size", "50");
     ConnectionConfigImpl config = new ConnectionConfigImpl(props);
     assertEquals(50, config.fetchSize());
+  }
+
+  @Test public void testHttpConnectionTimeoutDefault() {
+    ConnectionConfigImpl config = new ConnectionConfigImpl(new Properties());
+    assertEquals(180_000L, config.getHttpConnectionTimeout());
+  }
+
+  @Test public void testHttpConnectionTimeoutExplicit() {
+    Properties props = new Properties();
+    props.setProperty(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.camelName(), "5000");
+    ConnectionConfigImpl config = new ConnectionConfigImpl(props);
+    assertEquals(5_000L, config.getHttpConnectionTimeout());
+  }
+
+  @Test public void testHttpResponseTimeoutDefault() {
+    ConnectionConfigImpl config = new ConnectionConfigImpl(new Properties());
+    assertEquals(180_000L, config.getHttpResponseTimeout());
+  }
+
+  @Test public void testHttpResponseTimeoutExplicit() {
+    Properties props = new Properties();
+    props.setProperty(BuiltInConnectionProperty.HTTP_RESPONSE_TIMEOUT.camelName(), "5000");
+    ConnectionConfigImpl config = new ConnectionConfigImpl(props);
+    assertEquals(5_000L, config.getHttpResponseTimeout());
+  }
+
+  @Test public void testLoadBalancerDefaults() {
+    ConnectionConfigImpl config = new ConnectionConfigImpl(new Properties());
+    assertThat(config.getLBStrategy(), instanceOf(ShuffledRoundRobinLBStrategy.class));
+    assertEquals(3L, config.getLBConnectionFailoverRetries());
+    assertEquals(1_000L, config.getLBConnectionFailoverSleepTime());
   }
 }
 

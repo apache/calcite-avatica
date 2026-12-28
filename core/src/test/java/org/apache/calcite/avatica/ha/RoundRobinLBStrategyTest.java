@@ -16,26 +16,39 @@
  */
 package org.apache.calcite.avatica.ha;
 
+import org.apache.calcite.avatica.BuiltInConnectionProperty;
 import org.apache.calcite.avatica.ConnectionConfig;
+import org.apache.calcite.avatica.ConnectionConfigImpl;
 
-import org.junit.Assert;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
-import org.mockito.Mockito;
 
+import java.util.Properties;
+
+import static org.junit.Assert.assertEquals;
+
+/**
+ * Tests for {@link RoundRobinLBStrategy}.
+ */
 public class RoundRobinLBStrategyTest {
 
-  ConnectionConfig mockedConnectionConfig = Mockito.mock(ConnectionConfig.class);
-  RoundRobinLBStrategy roundRobinLBStrategy = RoundRobinLBStrategy.INSTANCE;
+  private final RoundRobinLBStrategy strategy = RoundRobinLBStrategy.INSTANCE;
 
-  @Test
-  public void getLbURL() {
-    String inputString = "http://host1.com,http://host2.com,http://host3.com";
-    Mockito.when(mockedConnectionConfig.getLbURLs()).thenReturn(inputString);
-    String[] urls = inputString.split(",");
-
-    Assert.assertEquals(urls[0], roundRobinLBStrategy.getLbURL(mockedConnectionConfig));
-    Assert.assertEquals(urls[1], roundRobinLBStrategy.getLbURL(mockedConnectionConfig));
-    Assert.assertEquals(urls[2], roundRobinLBStrategy.getLbURL(mockedConnectionConfig));
+  @Before @After public void clearStrategyState() {
+    strategy.configToIndexServedMap.clear();
+    strategy.configToUrlListMap.clear();
   }
 
+  @Test public void testCyclesThroughConfiguredUrlsInOrder() {
+    String inputString = "http://host1.com,http://host2.com,http://host3.com";
+    Properties props = new Properties();
+    props.setProperty(BuiltInConnectionProperty.LB_URLS.camelName(), inputString);
+    ConnectionConfig config = new ConnectionConfigImpl(props);
+
+    assertEquals("http://host1.com", strategy.getLbURL(config));
+    assertEquals("http://host2.com", strategy.getLbURL(config));
+    assertEquals("http://host3.com", strategy.getLbURL(config));
+    assertEquals("http://host1.com", strategy.getLbURL(config));
+  }
 }

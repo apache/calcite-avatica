@@ -186,36 +186,35 @@ public class KerberosConnection {
   }
 
   /**
-   * Stops the Kerberos renewal thread if it is still running. If the thread was already started
+   * Stops the Kerberos renewal thread if it is still running. If the thread was already stopped
    * or never started, this method does nothing.
    */
   public void stopRenewalThread() {
+    stopRenewalThread(5000L);
+  }
+
+  /**
+   * Stops the renewal thread, waiting up to {@code gracePeriodMillis} milliseconds in each of the
+   * two {@link Thread#join(long)} calls (graceful exit, then post-interrupt exit); {@code 0} waits
+   * indefinitely.
+   */
+  void stopRenewalThread(long gracePeriodMillis) {
     if (null != renewalTask && null != renewalThread) {
       LOG.debug("Informing RenewalTask to gracefully stop and interrupting the renewal thread.");
       renewalTask.asyncStop();
 
-      long now = System.currentTimeMillis();
-      long until = now + 5000;
-      while (now < until) {
-        if (renewalThread.isAlive()) {
-          try {
-            Thread.sleep(500);
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return;
-          }
-
-          now = System.currentTimeMillis();
-        } else {
-          break;
-        }
+      try {
+        renewalThread.join(gracePeriodMillis);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return;
       }
 
       if (renewalThread.isAlive()) {
         LOG.warn("Renewal thread failed to gracefully stop, interrupting it");
         renewalThread.interrupt();
         try {
-          renewalThread.join(5000);
+          renewalThread.join(gracePeriodMillis);
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
         }
