@@ -22,9 +22,17 @@ import org.junit.Test;
 import org.mockito.Mockito;
 
 import java.io.File;
+import java.util.AbstractMap;
+import java.util.Date;
 import java.util.Locale;
 import java.util.Map.Entry;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.security.auth.Subject;
+import javax.security.auth.kerberos.KerberosPrincipal;
+import javax.security.auth.kerberos.KerberosTicket;
 import javax.security.auth.login.Configuration;
 import javax.security.auth.login.LoginContext;
 
@@ -138,6 +146,144 @@ public class KerberosConnectionTest {
     assertTrue(
         String.format(Locale.ROOT, "start=%d, end=%d, now=%d", start, end, now),
         renewal.shouldRenew(start, end, now));
+  }
+
+  @Test public void testStopRenewalThreadStopsRunningThreadGracefully() throws Exception {
+    RenewalThreadHarness harness = startRenewalThread(false, () -> { });
+
+    harness.krbUtil.stopRenewalThread();
+
+    assertFalse("renewal thread should stop", harness.thread.isAlive());
+    assertFalse("graceful stop should not interrupt renewal thread", harness.interrupted.get());
+  }
+
+  @Test public void testStopRenewalThreadInterruptsStuckThread() throws Exception {
+    AtomicLong interruptNanos = new AtomicLong();
+    RenewalThreadHarness harness =
+        startRenewalThread(true, () -> interruptNanos.set(System.nanoTime()));
+
+    harness.krbUtil.stopRenewalThread(500L);
+
+    boolean alive = harness.thread.isAlive();
+    long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - interruptNanos.get());
+    // On a stalled machine the grace period can end before the thread does, so a live thread is an
+    // error only when stopRenewalThread returned early.
+    assertTrue("renewal thread alive, and stopRenewalThread returned " + waitedMillis
+        + " ms after the interrupt", !alive || waitedMillis >= 250L);
+    assertTrue("stuck renewal thread should be interrupted after grace period",
+        harness.interrupted.get());
+  }
+
+  @Test public void testStopRenewalThreadKeepsCallerInterruptedInGracefulWait() throws Exception {
+    RenewalThreadHarness harness = startRenewalThread(true, () -> { });
+    try {
+      Thread.currentThread().interrupt();
+      harness.krbUtil.stopRenewalThread(500L);
+      assertTrue("interrupt status of the caller", Thread.interrupted());
+      assertFalse("renewal thread should not be interrupted", harness.interrupted.get());
+    } finally {
+      harness.thread.interrupt();
+    }
+  }
+
+  @Test public void testStopRenewalThreadKeepsCallerInterruptedAfterThreadInterrupt()
+      throws Exception {
+    // The caller becomes interrupted as it interrupts the renewal thread, before it waits again.
+    RenewalThreadHarness harness =
+        startRenewalThread(true, () -> Thread.currentThread().interrupt());
+
+    harness.krbUtil.stopRenewalThread(50L);
+
+    assertTrue("interrupt status of the caller", Thread.interrupted());
+    assertTrue("renewal thread should be interrupted", harness.interrupted.get());
+  }
+
+  /**
+   * Logs in with a renewal thread that checks a ticket that needs no renewal.
+   *
+   * @param blockUntilInterrupted whether the thread ignores the request to stop until it is
+   *     interrupted, and then takes 100 ms to finish
+   * @param onInterrupt runs in any other thread that interrupts the renewal thread
+   */
+  private static RenewalThreadHarness startRenewalThread(boolean blockUntilInterrupted,
+      Runnable onInterrupt) throws Exception {
+    Subject subject = subjectWithValidTicket();
+    LoginContext loginContext = mock(LoginContext.class);
+    CountDownLatch enteredWait = new CountDownLatch(1);
+    AtomicBoolean interrupted = new AtomicBoolean(false);
+    Thread[] capturedThread = new Thread[1];
+
+    KerberosConnection krbUtil = new KerberosConnection("alice@EXAMPLE.COM",
+        new File("/bar.keytab")) {
+      @Override Entry<LoginContext, Subject> performKerberosLogin() {
+        return new AbstractMap.SimpleEntry<>(loginContext, subject);
+      }
+
+      @Override Entry<RenewalTask, Thread> createRenewalThread(LoginContext originalContext,
+          Subject originalSubject, long renewalPeriod) {
+        RenewalTask task = new RenewalTask(this, originalContext, originalSubject,
+            mock(Configuration.class), 10L) {
+          @Override void waitForNextCheck(long period) {
+            enteredWait.countDown();
+            if (blockUntilInterrupted) {
+              try {
+                Thread.sleep(60_000L);
+              } catch (InterruptedException e) {
+                super.waitForNextCheck(100L);
+                Thread.currentThread().interrupt();
+              }
+            } else {
+              super.waitForNextCheck(period);
+            }
+          }
+        };
+        Thread t = new Thread(task) {
+          @Override public void interrupt() {
+            interrupted.set(true);
+            super.interrupt();
+            // The renewal thread also restores its own interrupt status through this method.
+            if (Thread.currentThread() != this) {
+              onInterrupt.run();
+            }
+          }
+        };
+        t.setDaemon(true);
+        capturedThread[0] = t;
+        return new AbstractMap.SimpleEntry<>(task, t);
+      }
+    };
+
+    krbUtil.login();
+    assertTrue("renewal thread should enter wait", enteredWait.await(5, TimeUnit.SECONDS));
+    assertTrue("renewal thread should be alive before stopping", capturedThread[0].isAlive());
+    return new RenewalThreadHarness(krbUtil, capturedThread[0], interrupted);
+  }
+
+  /**
+   * Captures the running renewal thread and whether {@link Thread#interrupt()} was called on it.
+   */
+  private static final class RenewalThreadHarness {
+    final KerberosConnection krbUtil;
+    final Thread thread;
+    final AtomicBoolean interrupted;
+
+    RenewalThreadHarness(KerberosConnection krbUtil, Thread thread, AtomicBoolean interrupted) {
+      this.krbUtil = krbUtil;
+      this.thread = thread;
+      this.interrupted = interrupted;
+    }
+  }
+
+  private static Subject subjectWithValidTicket() {
+    long now = System.currentTimeMillis();
+    KerberosPrincipal client = new KerberosPrincipal("alice@EXAMPLE.COM");
+    KerberosPrincipal server = new KerberosPrincipal("krbtgt/EXAMPLE.COM@EXAMPLE.COM");
+    KerberosTicket ticket = new KerberosTicket(
+        new byte[] {1}, client, server, new byte[] {1}, 1, new boolean[7],
+        new Date(now), new Date(now), new Date(now + 3_600_000L), null, null);
+    Subject subject = new Subject();
+    subject.getPrivateCredentials().add(ticket);
+    return subject;
   }
 }
 

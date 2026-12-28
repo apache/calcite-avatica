@@ -16,49 +16,79 @@
  */
 package org.apache.calcite.avatica.ha;
 
+import org.apache.calcite.avatica.BuiltInConnectionProperty;
 import org.apache.calcite.avatica.ConnectionConfig;
+import org.apache.calcite.avatica.ConnectionConfigImpl;
 
-import org.junit.Assert;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
-import org.mockito.Mockito;
 
-import java.lang.reflect.Field;
-import java.util.Map;
-import java.util.Optional;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Properties;
+import java.util.Set;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
+
+/**
+ * Tests for {@link ShuffledRoundRobinLBStrategy}.
+ */
 public class ShuffledRoundRobinLBStrategyTest {
 
-  ConnectionConfig mockedConnectionConfig = Mockito.mock(ConnectionConfig.class);
-  ShuffledRoundRobinLBStrategy shuffledRoundRobinLBStrategy =
-      Mockito.spy(ShuffledRoundRobinLBStrategy.INSTANCE);
+  private final ShuffledRoundRobinLBStrategy strategy = ShuffledRoundRobinLBStrategy.INSTANCE;
 
-  @Test
-  public void getLbURL() throws NoSuchFieldException, IllegalAccessException {
-    String inputString = "http://host1.com,http://host2.com,http://host3.com";
-    Mockito.when(mockedConnectionConfig.getLbURLs()).thenReturn(inputString);
-    String firstURL = shuffledRoundRobinLBStrategy.getLbURL(mockedConnectionConfig);
-
-    String[] expectedUrls = getShuffledURLsFromStateState(
-        shuffledRoundRobinLBStrategy);
-
-    Assert.assertEquals(expectedUrls[0], firstURL);
-
-    for (int i = 1; i < expectedUrls.length; i++) {
-      Assert.assertEquals(expectedUrls[i],
-          shuffledRoundRobinLBStrategy.getLbURL(mockedConnectionConfig));
-    }
+  @Before @After public void clearStrategyState() {
+    strategy.configToIndexServedMap.clear();
+    strategy.configToUrlListMap.clear();
   }
-  private String[] getShuffledURLsFromStateState(
-      ShuffledRoundRobinLBStrategy shuffledRoundRobinLBStrategy)
-      throws NoSuchFieldException, IllegalAccessException {
-    Field fConfigToUrlListMap = ShuffledRoundRobinLBStrategy
-        .class.getDeclaredField("configToUrlListMap");
-    fConfigToUrlListMap.setAccessible(true);
-    @SuppressWarnings("unchecked")
-    Map<String, String[]> configToUrlListMap = (Map<String, String[]>) fConfigToUrlListMap
-        .get(shuffledRoundRobinLBStrategy);
-    Optional<String[]> oCachedUrls = configToUrlListMap.values().stream().findFirst();
-    Assert.assertTrue(oCachedUrls.isPresent());
-    return oCachedUrls.get();
+
+  @Test public void testVisitsEveryUrlOncePerCycleInStableOrder() {
+    String[] configuredUrls = {"http://host1.com", "http://host2.com", "http://host3.com"};
+    Properties props = new Properties();
+    props.setProperty(BuiltInConnectionProperty.LB_URLS.camelName(),
+        String.join(",", configuredUrls));
+    ConnectionConfig config = new ConnectionConfigImpl(props);
+
+    List<String> firstCycle = new ArrayList<>(configuredUrls.length);
+    for (int i = 0; i < configuredUrls.length; i++) {
+      firstCycle.add(strategy.getLbURL(config));
+    }
+    Set<String> expectedSet = new HashSet<>(Arrays.asList(configuredUrls));
+    assertEquals("first cycle must cover every configured URL once",
+        expectedSet, new HashSet<>(firstCycle));
+
+    List<String> secondCycle = new ArrayList<>(configuredUrls.length);
+    for (int i = 0; i < configuredUrls.length; i++) {
+      secondCycle.add(strategy.getLbURL(config));
+    }
+    assertEquals("second cycle must repeat the shuffled order", firstCycle, secondCycle);
+  }
+
+  @Test public void testEachClientGetsItsOwnOrder() {
+    // Two shuffles of 20 URLs give the same order once in 20! runs.
+    List<String> configuredUrls = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      configuredUrls.add("http://host" + i);
+    }
+    Properties props = new Properties();
+    props.setProperty(BuiltInConnectionProperty.LB_URLS.camelName(),
+        String.join(",", configuredUrls));
+    ConnectionConfig config = new ConnectionConfigImpl(props);
+
+    List<List<String>> orders = new ArrayList<>();
+    for (int client = 0; client < 2; client++) {
+      clearStrategyState();
+      List<String> order = new ArrayList<>();
+      for (int i = 0; i < configuredUrls.size(); i++) {
+        order.add(strategy.getLbURL(config));
+      }
+      orders.add(order);
+    }
+
+    assertNotEquals("URL order after the state is cleared", orders.get(0), orders.get(1));
   }
 }

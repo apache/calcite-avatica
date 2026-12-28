@@ -14,23 +14,30 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.calcite.avatica.test;
+package org.apache.calcite.avatica.jdbc;
 
-import org.apache.calcite.avatica.RemoteDriverTest;
-import org.apache.calcite.avatica.remote.ConnectionPropertiesTest;
+import org.apache.calcite.avatica.metrics.noop.NoopMetricsSystem;
 
-import org.junit.runner.RunWith;
-import org.junit.runners.Suite;
+import com.google.common.base.Ticker;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Properties;
 
 /**
- * Avatica test suite.
+ * Exposes package-private {@link JdbcMeta} seams to tests in sibling packages.
  */
-@RunWith(Suite.class)
-@Suite.SuiteClasses({
-    RemoteDriverTest.class,
-    ConnectionPropertiesTest.class
-    })
-public class AvaticaSuite {
+public final class JdbcMetaTestHelper {
+  private JdbcMetaTestHelper() {
+  }
+
+  public static JdbcMeta create(String url, Properties info, Ticker ticker) throws SQLException {
+    return new JdbcMeta(url, info, NoopMetricsSystem.getInstance(), ticker);
+  }
+
+  public static Connection getConnectionIfPresent(JdbcMeta meta, String id) {
+    return meta.getConnectionCache().getIfPresent(id);
+  }
 }
 
-// End AvaticaSuite.java
+// End JdbcMetaTestHelper.java

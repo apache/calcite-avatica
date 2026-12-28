@@ -21,127 +21,143 @@ import org.apache.calcite.avatica.AvaticaConnection;
 import org.apache.calcite.avatica.BuiltInConnectionProperty;
 import org.apache.calcite.avatica.ConnectionSpec;
 import org.apache.calcite.avatica.jdbc.JdbcMeta;
+import org.apache.calcite.avatica.jdbc.JdbcMetaTestHelper;
 import org.apache.calcite.avatica.server.HttpServer;
 
-import com.google.common.cache.Cache;
+import com.google.common.base.Ticker;
 
+import org.junit.AfterClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
-/** Tests covering {@link ConnectionPropertiesTest}. */
+/**
+ * Tests connection property synchronization when a server-side connection expires from the cache.
+ */
 @RunWith(Parameterized.class)
 public class ConnectionPropertiesTest {
   private static final AvaticaServersForTest SERVERS = new AvaticaServersForTest();
-  private static final Properties PROPERTIES = new Properties();
+  private static final AdjustableTicker TICKER = new AdjustableTicker();
+  private static JdbcMeta jdbcMeta;
 
-
-  private final HttpServer server;
   private final String url;
-  private final int port;
-  private final Driver.Serialization serialization;
   private final Properties clientReconnectProps = new Properties();
 
   @Parameterized.Parameters(name = "{0}")
   public static List<Object[]> parameters() throws Exception {
-    PROPERTIES.put(JdbcMeta.ConnectionCacheSettings.EXPIRY_DURATION.key(), "1");
-    PROPERTIES.put(JdbcMeta.ConnectionCacheSettings.EXPIRY_UNIT.key(), TimeUnit.SECONDS.name());
-    SERVERS.startServers(PROPERTIES);
+    Properties serverProperties = new Properties();
+    serverProperties.setProperty("user", ConnectionSpec.HSQLDB.username);
+    serverProperties.setProperty("password", ConnectionSpec.HSQLDB.password);
+    serverProperties.setProperty(JdbcMeta.ConnectionCacheSettings.EXPIRY_DURATION.key(), "1");
+    serverProperties.setProperty(JdbcMeta.ConnectionCacheSettings.EXPIRY_UNIT.key(),
+        TimeUnit.SECONDS.name());
+    jdbcMeta = JdbcMetaTestHelper.create(ConnectionSpec.HSQLDB.url, serverProperties, TICKER);
+    SERVERS.startServers(jdbcMeta);
     return SERVERS.getJUnitParameters();
   }
 
-  public ConnectionPropertiesTest(Driver.Serialization serialization,
-                                    HttpServer server) {
-    this.server = server;
-    this.port = this.server.getPort();
-    this.serialization = serialization;
-    this.url = SERVERS.getJdbcUrl(port, serialization);
+  @AfterClass public static void afterClass() throws Exception {
+    SERVERS.stopServers();
+  }
+
+  public ConnectionPropertiesTest(Driver.Serialization serialization, HttpServer server) {
+    this.url = SERVERS.getJdbcUrl(server.getPort(), serialization);
     this.clientReconnectProps.setProperty(
         BuiltInConnectionProperty.TRANSPARENT_RECONNECTION.camelName(), "true");
   }
 
-  @Test
-  public void testConnectionPropertiesSync() throws Exception {
+  @Test public void testConnectionPropertiesSync() throws Exception {
     ConnectionSpec.getDatabaseLock().lock();
-    try {
-      AvaticaConnection conn =
-              (AvaticaConnection) DriverManager.getConnection(url, clientReconnectProps);
+    try (AvaticaConnection conn =
+             (AvaticaConnection) DriverManager.getConnection(url, clientReconnectProps)) {
       conn.setAutoCommit(false);
       conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
 
-      // sync connection properties
-      conn.createStatement();
-      Connection remoteConn = getConnection(
-              AvaticaServersForTest.PropertyRemoteJdbcMetaFactory.getInstance(PROPERTIES), conn.id);
-
-      assertFalse(remoteConn.getAutoCommit());
-      assertEquals(remoteConn.getTransactionIsolation(),
-              Connection.TRANSACTION_REPEATABLE_READ);
-
-      // after 1s, remote connection expired and reopen
-      Thread.sleep(10000);
-
-      conn.createStatement();
-      Connection remoteConn1 = getConnection(
-              AvaticaServersForTest.PropertyRemoteJdbcMetaFactory.getInstance(PROPERTIES), conn.id);
-
-      assertFalse(remoteConn1.getAutoCommit());
-      assertEquals(remoteConn1.getTransactionIsolation(),
-              Connection.TRANSACTION_REPEATABLE_READ);
-    } finally {
-      ConnectionSpec.getDatabaseLock().unlock();
-    }
-  }
-
-  @Test
-  public void testConnectionPropertiesSyncNoReconnect() throws Exception {
-    ConnectionSpec.getDatabaseLock().lock();
-    try {
-      AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(url);
-      conn.setAutoCommit(false);
-      conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
-
-      // sync connection properties
-      conn.createStatement();
-      Connection remoteConn = getConnection(
-              AvaticaServersForTest.PropertyRemoteJdbcMetaFactory.getInstance(PROPERTIES), conn.id);
-
-      assertFalse(remoteConn.getAutoCommit());
-      assertEquals(remoteConn.getTransactionIsolation(),
-              Connection.TRANSACTION_REPEATABLE_READ);
-
-      // after 1s, remote connection expired and reopen
-      Thread.sleep(10000);
-
-      try {
-        conn.createStatement();
-        fail("Should have thrown AvaticaClientRuntimeException");
-      } catch (Exception e) {
-        assertTrue(e instanceof AvaticaClientRuntimeException);
+      // Sync connection properties to the remote server.
+      try (Statement stmt = conn.createStatement()) {
+        assertNotNull(stmt);
       }
+      Connection remoteConn = JdbcMetaTestHelper.getConnectionIfPresent(jdbcMeta, conn.id);
+      assertNotNull("initial remote connection", remoteConn);
+      assertFalse("remoteConn.getAutoCommit()", remoteConn.getAutoCommit());
+      assertEquals("remoteConn.getTransactionIsolation()",
+          Connection.TRANSACTION_REPEATABLE_READ, remoteConn.getTransactionIsolation());
+
+      // Advance the cache clock past the 1s expiry: the server evicts the connection, and the
+      // client reopens it because transparent_reconnection is enabled.
+      TICKER.advance(2, TimeUnit.SECONDS);
+
+      try (Statement stmt = conn.createStatement()) {
+        assertNotNull(stmt);
+      }
+      Connection remoteConn1 = JdbcMetaTestHelper.getConnectionIfPresent(jdbcMeta, conn.id);
+      assertNotNull("reopened remote connection", remoteConn1);
+      assertNotSame("expected a new remote connection after expiry", remoteConn, remoteConn1);
+      assertTrue("expired remote connection should be closed", remoteConn.isClosed());
+      assertFalse("remoteConn1.getAutoCommit()", remoteConn1.getAutoCommit());
+      assertEquals("remoteConn1.getTransactionIsolation()",
+          Connection.TRANSACTION_REPEATABLE_READ, remoteConn1.getTransactionIsolation());
     } finally {
       ConnectionSpec.getDatabaseLock().unlock();
     }
   }
 
-  private static Connection getConnection(JdbcMeta m, String id) throws Exception {
-    Field f = JdbcMeta.class.getDeclaredField("connectionCache");
-    f.setAccessible(true);
-    //noinspection unchecked
-    Cache<String, Connection> connectionCache = (Cache<String, Connection>) f.get(m);
-    return connectionCache.getIfPresent(id);
+  @Test public void testConnectionPropertiesSyncNoReconnect() throws Exception {
+    ConnectionSpec.getDatabaseLock().lock();
+    try (AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(url)) {
+      conn.setAutoCommit(false);
+      conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+
+      // Sync connection properties to the remote server.
+      try (Statement stmt = conn.createStatement()) {
+        assertNotNull(stmt);
+      }
+      Connection remoteConn = JdbcMetaTestHelper.getConnectionIfPresent(jdbcMeta, conn.id);
+      assertNotNull("initial remote connection", remoteConn);
+      assertFalse("remoteConn.getAutoCommit()", remoteConn.getAutoCommit());
+      assertEquals("remoteConn.getTransactionIsolation()",
+          Connection.TRANSACTION_REPEATABLE_READ, remoteConn.getTransactionIsolation());
+
+      // Advance the cache clock past the 1s expiry; without transparent reconnection, use fails.
+      TICKER.advance(2, TimeUnit.SECONDS);
+
+      AvaticaClientRuntimeException e =
+          assertThrows(AvaticaClientRuntimeException.class, conn::createStatement);
+      assertEquals("errorCode for " + e,
+          Service.ErrorResponse.MISSING_CONNECTION_ERROR_CODE, e.getErrorCode());
+    } finally {
+      ConnectionSpec.getDatabaseLock().unlock();
+    }
+  }
+
+  /**
+   * Thread-safe fake {@link Ticker} whose time advances only when tests call {@link #advance}.
+   */
+  private static final class AdjustableTicker extends Ticker {
+    private final AtomicLong nanos = new AtomicLong();
+
+    @Override public long read() {
+      return nanos.get();
+    }
+
+    void advance(long amount, TimeUnit unit) {
+      nanos.addAndGet(unit.toNanos(amount));
+    }
   }
 }
 

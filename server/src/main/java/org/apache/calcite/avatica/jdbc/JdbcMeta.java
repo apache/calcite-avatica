@@ -39,6 +39,7 @@ import org.apache.calcite.avatica.remote.TypedValue;
 import org.apache.calcite.avatica.util.Unsafe;
 
 import com.google.common.base.Optional;
+import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.RemovalListener;
@@ -184,9 +185,18 @@ public class JdbcMeta implements ProtobufMeta {
    */
   public JdbcMeta(String url, Properties info, MetricsSystem metrics)
       throws SQLException {
+    this(url, info, metrics, Ticker.systemTicker());
+  }
+
+  /** Creates a JdbcMeta whose connection and statement caches measure expiry with {@code ticker}.
+   * Package-private for tests: {@code Ticker} is a Guava type, and Guava is not on the compile
+   * classpath of the callers of this module. */
+  JdbcMeta(String url, Properties info, MetricsSystem metrics, Ticker ticker)
+      throws SQLException {
     this.url = url;
     this.info = info;
     this.metrics = Objects.requireNonNull(metrics);
+    Objects.requireNonNull(ticker);
 
     int concurrencyLevel = Integer.parseInt(
         info.getProperty(ConnectionCacheSettings.CONCURRENCY_LEVEL.key(),
@@ -208,6 +218,7 @@ public class JdbcMeta implements ProtobufMeta {
         .initialCapacity(initialCapacity)
         .maximumSize(maxCapacity)
         .expireAfterAccess(connectionExpiryDuration, connectionExpiryUnit)
+        .ticker(ticker)
         .removalListener(new ConnectionExpiryHandler())
         .build();
     LOG.debug("instantiated connection cache: {}", connectionCache.stats());
@@ -232,6 +243,7 @@ public class JdbcMeta implements ProtobufMeta {
         .initialCapacity(initialCapacity)
         .maximumSize(maxCapacity)
         .expireAfterAccess(connectionExpiryDuration, connectionExpiryUnit)
+        .ticker(ticker)
         .removalListener(new StatementExpiryHandler())
         .build();
 

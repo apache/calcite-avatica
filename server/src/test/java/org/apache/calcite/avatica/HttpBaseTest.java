@@ -44,9 +44,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.math.BigInteger;
+import java.nio.file.Files;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -78,24 +79,53 @@ public abstract class HttpBaseTest {
 
   protected static final String TARGET_DIR_NAME = System.getProperty("target.dir", "target");
   protected static final File TARGET_DIR =
-          new File(System.getProperty("user.dir"), TARGET_DIR_NAME);
-  protected static final File KEYSTORE = new File(TARGET_DIR, "avatica-test.jks");
-  protected static final File EMPTY_PW_KEYSTORE = new File(TARGET_DIR, "avatica-test-emptypw.jks");
+      new File(System.getProperty("user.dir"), TARGET_DIR_NAME);
+  protected static final File KEYSTORE_DIR = createTempKeyStoreDir();
+  protected static final File KEYSTORE = new File(KEYSTORE_DIR, "avatica-test.jks");
+  protected static final File EMPTY_PW_KEYSTORE =
+      new File(KEYSTORE_DIR, "avatica-test-emptypw.jks");
+
+  private static boolean defaultKeyStoresInitialized;
 
   protected static LocalService localService;
 
   protected final String jdbcUrl;
 
-  public static void setupClass() throws SQLException {
-    // Create a self-signed cert
-    createSelfSignedKeyStore(KEYSTORE, "localhost", KEYSTORE_PASSWORD);
-    createSelfSignedKeyStore(EMPTY_PW_KEYSTORE, "localhost", KEYSTORE_EMPTY_PASSWORD);
+  private static File createTempKeyStoreDir() {
+    if (!TARGET_DIR.exists() && !TARGET_DIR.mkdirs() && !TARGET_DIR.isDirectory()) {
+      throw new IllegalStateException("Failed to create target directory: " + TARGET_DIR);
+    }
+    try {
+      File dir = Files.createTempDirectory(TARGET_DIR.toPath(), "avatica-keystores-").toFile();
+      Runtime.getRuntime().addShutdownHook(new Thread(() -> SpnegoTestUtil.deleteRecursively(dir)));
+      return dir;
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to create temporary keystore directory", e);
+    }
+  }
 
-    // Create a LocalService around HSQLDB
-    JdbcMeta jdbcMeta;
-    jdbcMeta = new JdbcMeta(CONNECTION_SPEC.url,
+  public static void setupClass() throws SQLException {
+    ensureDefaultKeyStores();
+    setupLocalService();
+  }
+
+  /**
+   * Initializes {@link #localService} backed by HSQLDB without generating TLS keystores.
+   */
+  protected static void setupLocalService() throws SQLException {
+    JdbcMeta jdbcMeta = new JdbcMeta(CONNECTION_SPEC.url,
         CONNECTION_SPEC.username, CONNECTION_SPEC.password);
     localService = new LocalService(jdbcMeta);
+  }
+
+  private static void ensureDefaultKeyStores() {
+    if (defaultKeyStoresInitialized && KEYSTORE.isFile() && EMPTY_PW_KEYSTORE.isFile()) {
+      return;
+    }
+    new CertTool().createSelfSignedKeyStores("localhost", "avatica",
+        new File[] {KEYSTORE, EMPTY_PW_KEYSTORE},
+        new String[] {KEYSTORE_PASSWORD, KEYSTORE_EMPTY_PASSWORD});
+    defaultKeyStoresInitialized = true;
   }
 
   /**
@@ -103,10 +133,8 @@ public abstract class HttpBaseTest {
    */
   protected static void createSelfSignedKeyStore(File keystore, String hostname,
       String keystorePassword) {
-    if (keystore.isFile()) {
-      assertTrue("Failed to delete keystore: " + keystore, keystore.delete());
-    }
-    new CertTool().createSelfSignedCert(keystore, "avatica", keystorePassword, hostname);
+    new CertTool().createSelfSignedKeyStores(hostname, "avatica",
+        new File[] {keystore}, new String[] {keystorePassword});
   }
 
   @AfterClass public static void stopServers() throws KrbException {
@@ -136,25 +164,27 @@ public abstract class HttpBaseTest {
       Security.addProvider(new BouncyCastleProvider());
     }
 
-    private void createSelfSignedCert(File targetKeystore, String keyName,
-        String keystorePassword, String hostname) {
-      if (targetKeystore.exists()) {
-        throw new RuntimeException("Keystore already exists: " + targetKeystore);
-      }
-
+    private void createSelfSignedKeyStores(String hostname, String keyName,
+        File[] targetKeystores, String[] keystorePasswords) {
       try {
         KeyPair kp = generateKeyPair();
-
         X509Certificate cert = generateCert(hostname, kp, true, kp.getPublic(),
             kp.getPrivate());
 
-        char[] password = keystorePassword.toCharArray();
-        KeyStore keystore = KeyStore.getInstance("JKS");
-        keystore.load(null, null);
-        keystore.setCertificateEntry(keyName + "Cert", cert);
-        keystore.setKeyEntry(keyName + "Key", kp.getPrivate(), password, new Certificate[] {cert});
-        try (FileOutputStream fos = new FileOutputStream(targetKeystore)) {
-          keystore.store(fos, password);
+        for (int i = 0; i < targetKeystores.length; i++) {
+          File targetKeystore = targetKeystores[i];
+          if (targetKeystore.isFile()) {
+            assertTrue("Failed to delete keystore: " + targetKeystore, targetKeystore.delete());
+          }
+          char[] password = keystorePasswords[i].toCharArray();
+          KeyStore keystore = KeyStore.getInstance("JKS");
+          keystore.load(null, null);
+          keystore.setCertificateEntry(keyName + "Cert", cert);
+          keystore.setKeyEntry(keyName + "Key", kp.getPrivate(), password,
+              new Certificate[] {cert});
+          try (OutputStream fos = Files.newOutputStream(targetKeystore.toPath())) {
+            keystore.store(fos, password);
+          }
         }
       } catch (Exception e) {
         throw new RuntimeException(e);

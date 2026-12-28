@@ -18,10 +18,14 @@ package org.apache.calcite.avatica.ha;
 
 import org.apache.calcite.avatica.AvaticaConnection;
 import org.apache.calcite.avatica.BuiltInConnectionProperty;
+import org.apache.calcite.avatica.ConnectionConfig;
 import org.apache.calcite.avatica.remote.AvaticaCommonsHttpClientImpl;
 import org.apache.calcite.avatica.remote.AvaticaHttpClient;
+import org.apache.calcite.avatica.remote.AvaticaHttpClientFactory;
+import org.apache.calcite.avatica.remote.AvaticaHttpClientFactoryImpl;
 import org.apache.calcite.avatica.remote.AvaticaServersForTest;
 import org.apache.calcite.avatica.remote.Driver;
+import org.apache.calcite.avatica.remote.KerberosConnection;
 import org.apache.calcite.avatica.remote.RemoteProtobufService;
 import org.apache.calcite.avatica.server.AvaticaProtobufHandler;
 import org.apache.calcite.avatica.server.HttpServer;
@@ -29,404 +33,455 @@ import org.apache.calcite.avatica.server.Main;
 
 import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.hc.client5.http.HttpHostConnectException;
-import org.apache.hc.core5.util.Timeout;
 
-import org.junit.Assert;
-import org.junit.Assume;
+import org.junit.After;
+import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import java.io.PrintWriter;
-import java.io.StringWriter;
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URI;
+import java.net.URL;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.either;
+import static org.hamcrest.CoreMatchers.hasItem;
+import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
-import static org.junit.Assume.assumeFalse;
 
+/**
+ * End-to-end tests for client-side load balancing and HA connection properties.
+ */
 public class ConnectionPropertiesHATest {
   private static final AvaticaServersForTest SERVERS = new AvaticaServersForTest();
   private static final String[] SERVER_ARGS = {
     AvaticaServersForTest.FullyRemoteJdbcMetaFactory.class.getName()
   };
-  public static final int NO_OF_SERVERS = 5;
-  public static final String HTTP_LOCALHOST = "http://localhost:";
-  public static final String COMMA = ",";
-  public static final String OS_NAME_LOWERCASE =
-      System.getProperty("os.name").toLowerCase(Locale.ROOT);
-  public static final String WINDOWS_OS_PREFIX = "windows";
+  private static final int NO_OF_SERVERS = 3;
+  private static final String HTTP_LOCALHOST = "http://localhost:";
+  private static final String COMMA = ",";
+
+  private static final List<HttpServer> STARTED_SERVERS = new ArrayList<>();
+  private static int firstPort;
   private static String lbURLs = "";
-  private static final int START_PORT = 10000;
   private static String[] urls;
 
-  @BeforeClass
-  public static void beforeClass()
-      throws ClassNotFoundException,
-          InvocationTargetException,
-          InstantiationException,
-          IllegalAccessException,
-          NoSuchMethodException {
+  @BeforeClass public static void beforeClass() throws Exception {
     StringBuilder sb = new StringBuilder();
     for (int i = 0; i < NO_OF_SERVERS; i++) {
-      int port = START_PORT + i;
-      Main.start(SERVER_ARGS, port, AvaticaProtobufHandler::new);
+      HttpServer server = Main.start(SERVER_ARGS, 0, AvaticaProtobufHandler::new);
+      STARTED_SERVERS.add(server);
+      int port = server.getPort();
+      if (i == 0) {
+        firstPort = port;
+      }
       sb.append(HTTP_LOCALHOST).append(port).append(COMMA);
     }
     lbURLs = sb.substring(0, sb.length() - 1);
     urls = lbURLs.split(COMMA);
   }
 
-  @Test
-  public void connectionPropertiesNoHATest() throws Exception {
-    Properties properties = new Properties();
-    String url = SERVERS.getJdbcUrl(10000, Driver.Serialization.PROTOBUF);
-    AvaticaConnection conn1 = (AvaticaConnection) DriverManager.getConnection(url, properties);
-    Assert.assertNotNull(conn1);
+  @AfterClass public static void afterClass() throws Exception {
+    for (HttpServer server : STARTED_SERVERS) {
+      server.stop();
+    }
+    STARTED_SERVERS.clear();
   }
 
-  @Test
-  public void connectionPropertiesHATestRandomSelectLB() {
+  @Before @After public void clearStrategyState() {
+    RoundRobinLBStrategy.INSTANCE.configToIndexServedMap.clear();
+    RoundRobinLBStrategy.INSTANCE.configToUrlListMap.clear();
+    ShuffledRoundRobinLBStrategy.INSTANCE.configToIndexServedMap.clear();
+    ShuffledRoundRobinLBStrategy.INSTANCE.configToUrlListMap.clear();
+    SimulatingTimeoutHttpClientFactory.reset();
+  }
+
+  private static Properties lbProperties(Class<? extends LBStrategy> strategy, String lbUrls) {
     Properties properties = new Properties();
     properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), lbURLs);
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), RandomSelectLBStrategy.class.getName());
+    properties.put(BuiltInConnectionProperty.LB_URLS.name(), lbUrls);
+    properties.put(BuiltInConnectionProperty.LB_STRATEGY.name(), strategy.getName());
+    return properties;
+  }
 
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
+  @Test public void connectionPropertiesNoHATest() throws Exception {
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+    try (AvaticaConnection conn =
+             (AvaticaConnection) DriverManager.getConnection(url, new Properties())) {
+      assertNotNull(conn);
+      assertEquals(urls[0], getConnectionURI(conn));
+    }
+  }
+
+  @Test public void connectionPropertiesHATestRandomSelectLB() throws Exception {
+    Properties properties = lbProperties(RandomSelectLBStrategy.class, lbURLs);
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+    Set<String> expectedUrls = new HashSet<>(Arrays.asList(urls));
 
     for (int i = 0; i < NO_OF_SERVERS; i++) {
-      try {
-        getConnectionURI((AvaticaConnection) DriverManager.getConnection(url, properties));
-      } catch (Exception e) {
-        Assert.fail(); // Verify that exception is not generated.
+      try (AvaticaConnection conn =
+               (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+        assertThat("selected LB URL", expectedUrls, hasItem(getConnectionURI(conn)));
       }
     }
   }
 
-  @Test
-  public void connectionPropertiesHATestRoundRobinLB() throws Exception {
+  @Test public void connectionPropertiesHATestRoundRobinLB() throws Exception {
+    Properties properties = lbProperties(RoundRobinLBStrategy.class, lbURLs);
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
 
-    resetRoundRobinLBStrategyState();
-
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), lbURLs);
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), RoundRobinLBStrategy.class.getName());
-
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-
-    String uri1 =
-        getConnectionURI((AvaticaConnection) DriverManager.getConnection(url, properties));
-    Assert.assertEquals(urls[0], uri1);
-
-    String uri2 =
-        getConnectionURI((AvaticaConnection) DriverManager.getConnection(url, properties));
-    Assert.assertEquals(urls[1], uri2);
-
-    String uri3 =
-        getConnectionURI((AvaticaConnection) DriverManager.getConnection(url, properties));
-    Assert.assertEquals(urls[2], uri3);
-  }
-
-  @Test
-  public void connectionPropertiesHATestShuffledRoundRobinLB() throws Exception {
-    resetShuffledRoundRobinLBStrategyState();
-
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), lbURLs);
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), ShuffledRoundRobinLBStrategy.class.getName());
-
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-
-    String firstConnectiondURL =
-        getConnectionURI((AvaticaConnection) DriverManager.getConnection(url, properties));
-
-    Assert.assertNotNull(firstConnectiondURL);
-
-    for (int i = 0; i < NO_OF_SERVERS; i++) {
-      try {
-        getConnectionURI((AvaticaConnection) DriverManager.getConnection(url, properties));
-      } catch (Exception e) {
-        Assert.fail(); // In System test verify that exception is not generated.
+    for (String expectedUrl : urls) {
+      try (AvaticaConnection conn =
+               (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+        assertEquals(expectedUrl, getConnectionURI(conn));
       }
     }
   }
 
-  @Test
-  public void connectionPropertiesHATestInvalidLB() throws Exception {
+  @Test public void connectionPropertiesHATestShuffledRoundRobinLB() throws Exception {
+    Properties properties = lbProperties(ShuffledRoundRobinLBStrategy.class, lbURLs);
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+
+    List<String> firstCycle = new ArrayList<>(NO_OF_SERVERS);
+    for (int i = 0; i < NO_OF_SERVERS; i++) {
+      try (AvaticaConnection conn =
+               (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+        firstCycle.add(getConnectionURI(conn));
+      }
+    }
+    assertEquals("first cycle covers every configured URL once",
+        new HashSet<>(Arrays.asList(urls)), new HashSet<>(firstCycle));
+
+    List<String> secondCycle = new ArrayList<>(NO_OF_SERVERS);
+    for (int i = 0; i < NO_OF_SERVERS; i++) {
+      try (AvaticaConnection conn =
+               (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+        secondCycle.add(getConnectionURI(conn));
+      }
+    }
+    assertEquals("second cycle repeats shuffled order", firstCycle, secondCycle);
+  }
+
+  @Test public void connectionPropertiesHATestInvalidLB() {
     Properties properties = new Properties();
     properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
     properties.put(BuiltInConnectionProperty.LB_URLS.name(), lbURLs);
     properties.put(BuiltInConnectionProperty.LB_STRATEGY.name(), "com.incorrect.badLb");
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-    try {
-      DriverManager.getConnection(url, properties);
-    } catch (RuntimeException re) {
-      Assert.assertTrue(re.getCause() instanceof ClassNotFoundException);
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+
+    RuntimeException re =
+        assertThrows(RuntimeException.class, () -> DriverManager.getConnection(url, properties));
+    assertThat("cause of " + re, re.getCause(), instanceOf(ClassNotFoundException.class));
+  }
+
+  @Test public void testConnectionPropertiesHATestLongURlList() throws Exception {
+    StringBuilder sb = new StringBuilder(urls[0]);
+    for (int i = 1; i < 1000; i++) {
+      sb.append(COMMA).append("http://localhost:").append(20000 + i);
+    }
+    Properties properties = lbProperties(RoundRobinLBStrategy.class, sb.toString());
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+
+    try (AvaticaConnection conn =
+             (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+      assertEquals(urls[0], getConnectionURI(conn));
     }
   }
 
-  @Test
-  public void testConnectionPropertiesHATestLongURlList() throws Exception {
-    resetRoundRobinLBStrategyState();
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    StringBuilder sb = new StringBuilder();
-    for (int i = 0; i < 1000; i++) {
-      sb.append("http://localhost:").append(START_PORT + i).append(",");
-    }
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), sb.substring(0, sb.length() - 1));
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), RoundRobinLBStrategy.class.getName());
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-
-    AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(url, properties);
-    String uri1 = getConnectionURI(conn);
-    Assert.assertEquals(urls[0], uri1);
-  }
-
-  @Test
-  public void testConnectionPropertiesHATestInvalidLBUrl() throws Exception {
-    resetRoundRobinLBStrategyState();
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), "http://invalid:" + START_PORT);
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), RoundRobinLBStrategy.class.getName());
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-    try {
-      DriverManager.getConnection(url, properties);
-    } catch (RuntimeException re) {
-      Assert.assertTrue(re.getCause() instanceof UnknownHostException);
-    }
-  }
-
-  @Test
-  public void testConnectionPropertiesHALBFailover() throws Exception {
-    resetRoundRobinLBStrategyState();
-
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_RETRIES.name(), "1");
-    properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_SLEEP_TIME.name(), "100");
+  @Test public void testConnectionPropertiesHATestInvalidLBUrl() {
+    Properties properties =
+        lbProperties(RoundRobinLBStrategy.class, "http://nonexistent.invalid:1");
+    properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_RETRIES.name(), "0");
     properties.put(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.name(), "300");
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), RoundRobinLBStrategy.class.getName());
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
 
-    // Invalid URL at first position in  lb_urls
-    StringBuilder sb = new StringBuilder("http://invalidurl:").append(START_PORT).append(",");
-
-    // Put Valid URL at second position in lb_urls. This should be returned during failover.
-    sb.append(urls[0]).append(",");
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), sb.substring(0, sb.length() - 1));
-
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-    AvaticaConnection connection = (AvaticaConnection) DriverManager.getConnection(url, properties);
-    String uri = getConnectionURI(connection);
-    Assert.assertEquals(urls[0], uri);
+    RuntimeException re =
+        assertThrows(RuntimeException.class, () -> DriverManager.getConnection(url, properties));
+    assertThat("cause of " + re, re.getCause(), instanceOf(UnknownHostException.class));
   }
 
-  @Test
-  public void testConnectionPropertiesHAHttpConnectionTimeout5Sec() throws Exception {
-    // Skip the test for Windows.
-    Assume.assumeFalse("Skipping on Windows.", OS_NAME_LOWERCASE.startsWith(WINDOWS_OS_PREFIX));
-    Properties properties = new Properties();
+  @Test public void testConnectionPropertiesHALBFailover() throws Exception {
+    AtomicBoolean failedServerContacted = new AtomicBoolean(false);
+    try (ServerSocket failingServer =
+             new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      Thread rejectOnce = new Thread(() -> {
+        try (Socket client = failingServer.accept();
+             InputStream in = new BufferedInputStream(client.getInputStream());
+             OutputStream out = client.getOutputStream()) {
+          failedServerContacted.set(true);
+          drainHttpRequest(in);
+          out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+              .getBytes(StandardCharsets.US_ASCII));
+          out.flush();
+        } catch (IOException ignored) {
+          // ServerSocket closed during teardown.
+        }
+      });
+      rejectOnce.setDaemon(true);
+      rejectOnce.start();
 
+      String failingUrl = HTTP_LOCALHOST + failingServer.getLocalPort();
+      Properties properties =
+          lbProperties(RoundRobinLBStrategy.class, failingUrl + COMMA + urls[0]);
+      properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_RETRIES.name(), "1");
+      properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_SLEEP_TIME.name(), "1");
+      properties.put(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.name(), "300");
+
+      String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+      try (AvaticaConnection connection =
+               (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+        assertEquals(urls[0], getConnectionURI(connection));
+      }
+      rejectOnce.join(1000);
+      assertTrue("failing first LB URL should have been contacted before failover",
+          failedServerContacted.get());
+    }
+  }
+
+  private static void drainHttpRequest(InputStream in) throws IOException {
+    int contentLength = 0;
+    String line;
+    while ((line = readAsciiLine(in)) != null && !line.isEmpty()) {
+      String lower = line.toLowerCase(Locale.ROOT);
+      if (lower.startsWith("content-length:")) {
+        contentLength = Integer.parseInt(line.substring("content-length:".length()).trim());
+      }
+    }
+    int remaining = contentLength;
+    byte[] buffer = new byte[1024];
+    while (remaining > 0) {
+      int n = in.read(buffer, 0, Math.min(buffer.length, remaining));
+      if (n < 0) {
+        break;
+      }
+      remaining -= n;
+    }
+  }
+
+  private static String readAsciiLine(InputStream in) throws IOException {
+    StringBuilder buf = new StringBuilder();
+    int b;
+    while ((b = in.read()) != -1) {
+      if (b == '\n') {
+        break;
+      }
+      if (b != '\r') {
+        buf.append((char) (b & 0xff));
+      }
+    }
+    if (b == -1 && buf.length() == 0) {
+      return null;
+    }
+    return buf.toString();
+  }
+
+  @Test public void testConnectionPropertiesHALBFailoverAfterConnectTimeout() throws Exception {
+    SimulatingTimeoutHttpClientFactory.REMAINING_TIMEOUT_FAILURES.set(1);
+    Properties properties =
+        lbProperties(RoundRobinLBStrategy.class, "http://127.0.0.1:1" + COMMA + urls[0]);
+    properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_RETRIES.name(), "1");
+    properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_SLEEP_TIME.name(), "1");
+    properties.put(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.name(), "500");
+    properties.put(BuiltInConnectionProperty.HTTP_CLIENT_FACTORY.name(),
+        SimulatingTimeoutHttpClientFactory.class.getName());
+
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+    try (AvaticaConnection connection =
+             (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+      assertEquals(urls[0], getConnectionURI(connection));
+    }
+    assertEquals("URLs that timed out", Collections.singletonList("http://127.0.0.1:1"),
+        SimulatingTimeoutHttpClientFactory.ATTEMPTED_URLS);
+  }
+
+  @Test public void testConnectionPropertiesHAHttpConnectionTimeout() {
+    // Omit LB_STRATEGY so default load-balancing strategy resolution is also exercised end to end.
+    Properties properties = new Properties();
     properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
+    properties.put(BuiltInConnectionProperty.LB_URLS.name(), "http://127.0.0.1:1");
     properties.put(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.name(), "5000");
     properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_RETRIES.name(), "0");
-    // 240.0.0.1 is special URL which should result in connection timeout.
-    // (Except on Windows)
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), "http://240.0.0.1:" + 9000);
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-    long startTime = System.currentTimeMillis();
-    try {
-      DriverManager.getConnection(url, properties);
-    } catch (RuntimeException re) {
-      assumeFalse(
-          "Got HttpHostConnectException, probably running in  WSL / Docker Desktop on Windows.",
-          re.getCause() instanceof HttpHostConnectException);
-      long endTime = System.currentTimeMillis();
-      long elapsedTime = endTime - startTime;
-      String stackTrace = "";
-      try (StringWriter sw = new StringWriter();
-           PrintWriter pw = new PrintWriter(sw)) {
-        re.printStackTrace(pw);
-        stackTrace = sw.toString();
-      }
-      Assert.assertTrue(
-          "Expected RuntimeException with ConnectTimeoutException cause, got:\n" + stackTrace,
-          re.getCause() instanceof ConnectTimeoutException);
-      Assert.assertTrue("Elapsed time: " + elapsedTime + " ms, expected less than 3 minutes",
-          elapsedTime < Timeout.ofMinutes(3).toMilliseconds());
-      Assert.assertTrue("Elapsed time: " + elapsedTime + " ms, expected at least 5000 ms",
-          elapsedTime >= 5000);
-    }
+    properties.put(BuiltInConnectionProperty.HTTP_CLIENT_FACTORY.name(),
+        SimulatingTimeoutHttpClientFactory.class.getName());
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+
+    RuntimeException re =
+        assertThrows(RuntimeException.class, () -> DriverManager.getConnection(url, properties));
+    assertThat("cause of " + re, re.getCause(), instanceOf(ConnectTimeoutException.class));
+    assertEquals("URLs attempted with retries=0", Collections.singletonList("http://127.0.0.1:1"),
+        SimulatingTimeoutHttpClientFactory.ATTEMPTED_URLS);
+    assertEquals("HTTP_CONNECTION_TIMEOUT ms passed to the client factory", (Long) 5_000L,
+        SimulatingTimeoutHttpClientFactory.OBSERVED_TIMEOUT.get());
   }
 
-  @Test
-  public void testConnectionPropertiesCreateStatementAfterDisconnect() throws Exception {
-    resetRoundRobinLBStrategyState();
-    // Start a new server at port 100 port from the startport
-    int test_server_port = START_PORT + 100;
-    HttpServer avaticaServer =
-        Main.start(SERVER_ARGS, test_server_port, AvaticaProtobufHandler::new);
-
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
+  @Test public void testConnectionPropertiesHAFailoverRetriesExhausted() {
+    Properties properties = lbProperties(RoundRobinLBStrategy.class,
+        "http://127.0.0.1:1,http://127.0.0.1:2,http://127.0.0.1:3");
+    properties.put(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.name(), "500");
     properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_RETRIES.name(), "2");
-    properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_SLEEP_TIME.name(), "100");
-    properties.put(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.name(), "300");
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), RoundRobinLBStrategy.class.getName());
-    StringBuilder sb = new StringBuilder();
-    // First URL will be server we started in this test
-    sb.append("http://localhost:").append(test_server_port).append(",");
-    for (int i = 0; i < NO_OF_SERVERS; i++) {
-      sb.append("http://localhost:").append(START_PORT + i).append(",");
-    }
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), sb.substring(0, sb.length() - 1));
+    properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_SLEEP_TIME.name(), "0");
+    properties.put(BuiltInConnectionProperty.HTTP_CLIENT_FACTORY.name(),
+        SimulatingTimeoutHttpClientFactory.class.getName());
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
 
-    // Create a connection
-    String url = SERVERS.getJdbcUrl(test_server_port, Driver.Serialization.PROTOBUF);
-    AvaticaConnection conn = (AvaticaConnection) DriverManager.getConnection(url, properties);
+    RuntimeException re =
+        assertThrows(RuntimeException.class, () -> DriverManager.getConnection(url, properties));
+    assertThat("cause of " + re, re.getCause(), instanceOf(ConnectTimeoutException.class));
+    assertEquals("1 initial attempt plus 2 retries",
+        Arrays.asList("http://127.0.0.1:1", "http://127.0.0.1:2", "http://127.0.0.1:3"),
+        SimulatingTimeoutHttpClientFactory.ATTEMPTED_URLS);
+  }
 
-    // Create statement
-    Statement stmt = conn.createStatement();
-
-    String tableName = "TEST_TABLE";
-    // Execute some queries
-    assertFalse(stmt.execute("DROP TABLE IF EXISTS " + tableName));
-    assertFalse(stmt.execute("CREATE TABLE " + tableName + " (pk integer, msg varchar(10))"));
-    assertEquals(1, stmt.executeUpdate("INSERT INTO " + tableName + " VALUES(1, 'abcd')"));
-
-    ResultSet results = stmt.executeQuery("SELECT count(1) FROM " + tableName);
-    assertNotNull(results);
-    assertTrue(results.next());
-    assertEquals(1, results.getInt(1));
-
-    // Stop a server
-    avaticaServer.stop();
-
-    // Execute query on statement - It fails with SQL exception.
+  @Test public void testConnectionPropertiesCreateStatementAfterDisconnect() throws Exception {
+    HttpServer avaticaServer = Main.start(SERVER_ARGS, 0, AvaticaProtobufHandler::new);
+    int testServerPort = avaticaServer.getPort();
     try {
-      stmt.execute("SELECT count(1) FROM " + tableName);
-    } catch (Exception e) {
-      assertTrue(e instanceof SQLException);
-      assertThat(e.getMessage().toLowerCase(Locale.ROOT), either(
-          containsString("connection refused"))
-          .or(containsString("connection abort"))
-          .or(containsString("connection reset")));
-    }
+      String lbUrls = HTTP_LOCALHOST + testServerPort + COMMA + lbURLs;
+      Properties properties = lbProperties(RoundRobinLBStrategy.class, lbUrls);
+      properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_RETRIES.name(), "2");
+      properties.put(BuiltInConnectionProperty.LB_CONNECTION_FAILOVER_SLEEP_TIME.name(), "0");
+      properties.put(BuiltInConnectionProperty.HTTP_CONNECTION_TIMEOUT.name(), "300");
 
-    // Create statement with conn - Fails with HttpHostConnectException.
-    try {
-      Statement stmt2 = conn.createStatement();
-      stmt2.execute("SELECT count(1) FROM " + tableName);
-      fail("Should have thrown connection refused error.");
-    } catch (Exception e) {
-      assertTrue(e instanceof RuntimeException);
-      assertNotNull(e.getCause());
-      assertTrue(e.getCause() instanceof HttpHostConnectException);
-      assertTrue(e.getMessage().contains("Connection refused"));
+      String url = SERVERS.getJdbcUrl(testServerPort, Driver.Serialization.PROTOBUF);
+      AvaticaConnection conn = null;
+      Statement stmt = null;
+      try {
+        conn = (AvaticaConnection) DriverManager.getConnection(url, properties);
+        stmt = conn.createStatement();
+        final Statement openStmt = stmt;
+        final AvaticaConnection openConn = conn;
+        String tableName = "TEST_TABLE";
+        assertFalse(openStmt.execute("DROP TABLE IF EXISTS " + tableName));
+        assertFalse(openStmt.execute(
+            "CREATE TABLE " + tableName + " (pk integer, msg varchar(10))"));
+        assertEquals(1, openStmt.executeUpdate(
+            "INSERT INTO " + tableName + " VALUES(1, 'abcd')"));
+
+        try (ResultSet results = openStmt.executeQuery("SELECT count(1) FROM " + tableName)) {
+          assertNotNull(results);
+          assertTrue(results.next());
+          assertEquals(1, results.getInt(1));
+        }
+
+        // Stop the server backing this connection.
+        avaticaServer.stop();
+        avaticaServer = null;
+
+        // Executing on an existing statement fails with SQLException.
+        SQLException sqlException = assertThrows(SQLException.class,
+            () -> openStmt.execute("SELECT count(1) FROM " + tableName));
+        assertThat("message of " + sqlException,
+            sqlException.getMessage().toLowerCase(Locale.ROOT),
+            either(containsString("connection refused"))
+                .or(containsString("connection abort"))
+                .or(containsString("connection reset")));
+
+        // Creating a new statement on the disconnected connection fails with
+        // HttpHostConnectException.
+        RuntimeException runtimeException = assertThrows(RuntimeException.class, () -> {
+          Statement stmt2 = openConn.createStatement();
+          stmt2.execute("SELECT count(1) FROM " + tableName);
+        });
+        assertThat("cause of " + runtimeException, runtimeException.getCause(),
+            instanceOf(HttpHostConnectException.class));
+        assertThat("message of " + runtimeException,
+            runtimeException.getMessage().toLowerCase(Locale.ROOT),
+            containsString("connection refused"));
+      } finally {
+        closeQuietly(stmt);
+        closeQuietly(conn);
+      }
+    } finally {
+      if (avaticaServer != null) {
+        avaticaServer.stop();
+      }
     }
   }
 
-  @Test
-  public void testShuffledRoundRobinLBStrategyThreadSafe() throws Exception {
-    resetShuffledRoundRobinLBStrategyState();
-
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), ShuffledRoundRobinLBStrategy.class.getName());
-    StringBuilder sb = new StringBuilder();
-    // First URL will be server we started in this test
-    for (int i = 0; i < NO_OF_SERVERS; i++) {
-      sb.append("http://localhost:").append(START_PORT + i).append(",");
+  private static void closeQuietly(AutoCloseable closeable) {
+    if (closeable != null) {
+      try {
+        closeable.close();
+      } catch (Exception ignored) {
+        // Expected when the backing server has already been stopped.
+      }
     }
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), sb.substring(0, sb.length() - 1));
-
-    // Create a connection
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-    Callable<AvaticaConnection> callable =
-        () -> (AvaticaConnection) DriverManager.getConnection(url, properties);
-    ExecutorService executorService = Executors.newFixedThreadPool(2);
-    Future<AvaticaConnection> result1 = executorService.submit(callable);
-    Future<AvaticaConnection> result2 = executorService.submit(callable);
-    executorService.shutdown();
-
-    AvaticaConnection connection1 = result1.get();
-    AvaticaConnection connection2 = result2.get();
-    assertNotNull(connection1);
-    assertNotNull(connection2);
-
-    // Verify that both threads got connections with different hosts
-    assertNotEquals(getConnectionURI(connection1), getConnectionURI(connection2));
   }
 
-  @Test
-  public void testRoundRobinLBStrategyThreadSafe() throws Exception {
-    resetRoundRobinLBStrategyState();
-    Properties properties = new Properties();
-    properties.put(BuiltInConnectionProperty.USE_CLIENT_SIDE_LB.name(), "true");
-    properties.put(
-        BuiltInConnectionProperty.LB_STRATEGY.name(), RoundRobinLBStrategy.class.getName());
-    StringBuilder sb = new StringBuilder();
-    // First URL will be server we started in this test
-    for (int i = 0; i < NO_OF_SERVERS; i++) {
-      sb.append("http://localhost:").append(START_PORT + i).append(",");
-    }
-    properties.put(BuiltInConnectionProperty.LB_URLS.name(), sb.substring(0, sb.length() - 1));
+  @Test public void testShuffledRoundRobinLBStrategyThreadSafe() throws Exception {
+    Properties properties = lbProperties(ShuffledRoundRobinLBStrategy.class, lbURLs);
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
 
-    // Create a connection
-    String url = SERVERS.getJdbcUrl(START_PORT, Driver.Serialization.PROTOBUF);
-    Callable<AvaticaConnection> callable =
-        () -> (AvaticaConnection) DriverManager.getConnection(url, properties);
+    List<String> uris = openTwoConcurrentConnections(url, properties);
+    assertNotEquals("concurrent connections should hit distinct hosts", uris.get(0), uris.get(1));
+  }
+
+  @Test public void testRoundRobinLBStrategyThreadSafe() throws Exception {
+    Properties properties = lbProperties(RoundRobinLBStrategy.class, lbURLs);
+    String url = SERVERS.getJdbcUrl(firstPort, Driver.Serialization.PROTOBUF);
+
+    List<String> uris = openTwoConcurrentConnections(url, properties);
+    assertNotEquals("concurrent connections should hit distinct hosts", uris.get(0), uris.get(1));
+    assertEquals("concurrent round-robin should serve first two URLs",
+        new HashSet<>(Arrays.asList(urls[0], urls[1])), new HashSet<>(uris));
+  }
+
+  private List<String> openTwoConcurrentConnections(String url, Properties properties)
+      throws Exception {
+    CyclicBarrier barrier = new CyclicBarrier(2);
+    Callable<String> callable = () -> {
+      barrier.await();
+      try (AvaticaConnection conn =
+               (AvaticaConnection) DriverManager.getConnection(url, properties)) {
+        assertNotNull(conn);
+        return getConnectionURI(conn);
+      }
+    };
     ExecutorService executorService = Executors.newFixedThreadPool(2);
-    Future<AvaticaConnection> result1 = executorService.submit(callable);
-    Future<AvaticaConnection> result2 = executorService.submit(callable);
-    executorService.shutdown();
-
-    AvaticaConnection connection1 = result1.get();
-    AvaticaConnection connection2 = result2.get();
-    assertNotNull(connection1);
-    assertNotNull(connection2);
-
-    // Verify URLs are not same when connections are created in different threads.
-    String url1 = getConnectionURI(connection1);
-    String url2 = getConnectionURI(connection2);
-
-    //Verify that both threads got connections with different hosts
-    assertNotEquals(url1, url2);
-
-    //Verify that T1 picked-up URL0 and T2 picked-up URL1 or vice versa
-    assertTrue(urls[0].equals(url1)  && urls[1].equals(url2)
-        || urls[0].equals(url2) && urls[1].equals(url1));
+    try {
+      Future<String> result1 = executorService.submit(callable);
+      Future<String> result2 = executorService.submit(callable);
+      return Arrays.asList(result1.get(), result2.get());
+    } finally {
+      executorService.shutdownNow();
+    }
   }
 
   private String getConnectionURI(AvaticaConnection conn)
@@ -446,41 +501,41 @@ public class ConnectionPropertiesHATest {
     return uri.toString();
   }
 
-  @SuppressWarnings("unchecked")
-  private void resetRoundRobinLBStrategyState()
-      throws NoSuchFieldException, IllegalAccessException {
-    Field configToIndexServedMapField =
-        RoundRobinLBStrategy.class.getDeclaredField("configToIndexServedMap");
-    configToIndexServedMapField.setAccessible(true);
-    Map<String, Integer> configToIndexServedMap =
-        (Map<String, Integer>) configToIndexServedMapField.get(RoundRobinLBStrategy.INSTANCE);
-    configToIndexServedMap.clear();
+  /**
+   * Creates clients that fail every request with the exception that
+   * {@link AvaticaCommonsHttpClientImpl} throws after a connect timeout. Once
+   * {@link #REMAINING_TIMEOUT_FAILURES} is zero, the factory returns clients that connect normally.
+   */
+  public static class SimulatingTimeoutHttpClientFactory implements AvaticaHttpClientFactory {
+    /** Connect timeout, in milliseconds, configured for the last request that failed. */
+    static final AtomicReference<Long> OBSERVED_TIMEOUT = new AtomicReference<>();
+    /** URLs of the requests that failed with the simulated timeout, in the order of attempts. */
+    static final List<String> ATTEMPTED_URLS = new CopyOnWriteArrayList<>();
+    /** Number of client creations that simulate a connect timeout; negative means all. */
+    static final AtomicInteger REMAINING_TIMEOUT_FAILURES = new AtomicInteger(-1);
 
-    Field configToUrlListMapField =
-        RoundRobinLBStrategy.class.getDeclaredField("configToIndexServedMap");
-    configToIndexServedMapField.setAccessible(true);
-    Map<String, Integer> configToUrlListMap =
-        (Map<String, Integer>) configToUrlListMapField.get(RoundRobinLBStrategy.INSTANCE);
-    configToUrlListMap.clear();
+    static void reset() {
+      OBSERVED_TIMEOUT.set(null);
+      ATTEMPTED_URLS.clear();
+      REMAINING_TIMEOUT_FAILURES.set(-1);
+    }
 
-  }
-  @SuppressWarnings("unchecked")
-  private void resetShuffledRoundRobinLBStrategyState()
-      throws NoSuchFieldException, IllegalAccessException {
-    Field configToIndexServedMapField =
-        ShuffledRoundRobinLBStrategy.class.getDeclaredField("configToIndexServedMap");
-    configToIndexServedMapField.setAccessible(true);
-    Map<String, Integer> configToIndexServedMap =
-        (Map<String, Integer>) configToIndexServedMapField
-            .get(ShuffledRoundRobinLBStrategy.INSTANCE);
-    configToIndexServedMap.clear();
-
-    Field configToUrlListMapField =
-        ShuffledRoundRobinLBStrategy.class.getDeclaredField("configToIndexServedMap");
-    configToIndexServedMapField.setAccessible(true);
-    Map<String, Integer> configToUrlListMap =
-        (Map<String, Integer>) configToUrlListMapField
-            .get(ShuffledRoundRobinLBStrategy.INSTANCE);
-    configToUrlListMap.clear();
+    @Override public AvaticaHttpClient getClient(URL url, ConnectionConfig config,
+        KerberosConnection kerberosUtil) {
+      int remaining = REMAINING_TIMEOUT_FAILURES.get();
+      if (remaining == 0) {
+        return new AvaticaHttpClientFactoryImpl().getClient(url, config, kerberosUtil);
+      }
+      if (remaining > 0) {
+        REMAINING_TIMEOUT_FAILURES.decrementAndGet();
+      }
+      return request -> {
+        ATTEMPTED_URLS.add(url.toString());
+        OBSERVED_TIMEOUT.set(config.getHttpConnectionTimeout());
+        throw new RuntimeException(new ConnectTimeoutException("simulated connect timeout"));
+      };
+    }
   }
 }
+
+// End ConnectionPropertiesHATest.java

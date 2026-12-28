@@ -18,7 +18,6 @@ package org.apache.calcite.avatica.remote;
 
 import org.apache.calcite.avatica.ConnectionSpec;
 import org.apache.calcite.avatica.Meta;
-import org.apache.calcite.avatica.NoSuchStatementException;
 import org.apache.calcite.avatica.jdbc.JdbcMeta;
 import org.apache.calcite.avatica.metrics.MetricsSystemConfiguration;
 import org.apache.calcite.avatica.remote.Driver.Serialization;
@@ -30,10 +29,6 @@ import org.apache.calcite.avatica.server.HandlerFactory;
 import org.apache.calcite.avatica.server.HttpServer;
 import org.apache.calcite.avatica.server.Main;
 
-import org.mockito.Mockito;
-import org.mockito.internal.stubbing.answers.CallsRealMethods;
-import org.mockito.invocation.InvocationOnMock;
-
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -41,12 +36,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Properties;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.matches;
 /**
  * Utility class which encapsulates the setup required to write Avatica tests that run against
  * servers using each serialization approach.
@@ -82,19 +71,17 @@ public class AvaticaServersForTest {
   }
 
   /**
-   * Starts Avatica servers for each serialization type with the properties.
+   * Starts Avatica servers for each serialization type backed by {@code meta}.
    */
-  public void startServers(Properties properties) {
+  public void startServers(Meta meta) {
     final HandlerFactory factory = new HandlerFactory();
 
     // Construct the JSON server
-    Service jsonService =
-            new LocalService(PropertyRemoteJdbcMetaFactory.getInstance(properties));
+    Service jsonService = new LocalService(meta);
     startServer(factory, jsonService, Serialization.JSON, null, null);
 
     // Construct the Protobuf server
-    Service protobufService =
-            new LocalService(PropertyRemoteJdbcMetaFactory.getInstance(properties));
+    Service protobufService = new LocalService(meta);
     startServer(factory, protobufService, Serialization.PROTOBUF, null, null);
   }
 
@@ -195,27 +182,10 @@ public class AvaticaServersForTest {
     static JdbcMeta getInstance() {
       if (instance == null) {
         try {
-          JdbcMeta realInstance = new JdbcMeta(CONNECTION_SPEC.url, CONNECTION_SPEC.username,
-                  CONNECTION_SPEC.password);
-          // Add a configurable delay to the Statement.execute() method based on a DELAY SQL comment
-          instance = Mockito.spy(realInstance);
-          Mockito.doAnswer(new CallsRealMethods() {
-            @Override
-            public Object answer(InvocationOnMock invocation) throws Throwable {
-              Pattern pattern = Pattern.compile("/\\* DELAY=(\\d+) \\*/");
-              Matcher matcher = pattern.matcher((String) invocation.getArgument(1));
-              if (matcher.find()) {
-                long delay =  Long.parseLong(matcher.group(1));
-                Thread.sleep(delay);
-              }
-              return super.answer(invocation);
-            }
-          })
-              .when(instance).prepareAndExecute(any(Meta.StatementHandle.class),
-              matches("/\\* DELAY=(\\d+) \\*/"),
-              any(long.class), any(int.class), any(Meta.PrepareCallback.class));
-        } catch (SQLException | NoSuchStatementException e) {
-          throw new RuntimeException("Error when applying test DELAY via Mockito", e);
+          instance = new JdbcMeta(CONNECTION_SPEC.url, CONNECTION_SPEC.username,
+              CONNECTION_SPEC.password);
+        } catch (SQLException e) {
+          throw new RuntimeException(e);
         }
       }
       return instance;
@@ -223,34 +193,6 @@ public class AvaticaServersForTest {
 
     @Override public Meta create(List<String> args) {
       return getInstance();
-    }
-  }
-
-  /** Factory that provides a {@link JdbcMeta} with properties. */
-  public static class PropertyRemoteJdbcMetaFactory implements Meta.Factory {
-
-    private static Map<Properties, JdbcMeta> instances = new HashMap<>();
-
-    static JdbcMeta getInstance(Properties properties) {
-      try {
-        if (properties == null) {
-          return new JdbcMeta(CONNECTION_SPEC.url, CONNECTION_SPEC.username,
-                    CONNECTION_SPEC.password);
-        }
-        if (instances.get(properties) == null) {
-          properties.put("user", CONNECTION_SPEC.username);
-          properties.put("password", CONNECTION_SPEC.password);
-          JdbcMeta instance = new JdbcMeta(CONNECTION_SPEC.url, properties);
-          instances.put(properties, instance);
-        }
-      } catch (SQLException e) {
-        throw new RuntimeException(e);
-      }
-      return instances.get(properties);
-    }
-
-    @Override public Meta create(List<String> args) {
-      return getInstance(new Properties());
     }
   }
 }
